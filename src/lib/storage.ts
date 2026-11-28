@@ -1,0 +1,241 @@
+import type {
+  ChatSession,
+  GenerationSettings,
+  KnowledgeChunk,
+  WebSearchSettings,
+  WorkspaceFile,
+} from '../types';
+
+const DB_NAME = 'kama-mobile-ai-v5';
+const DB_VERSION = 1;
+const STORE_KV = 'kv';
+const STORE_FILES = 'files';
+
+export const DEFAULT_SYSTEM_PROMPT =
+  'You are KAMA Mobile AI, a high-precision local AI agent fluent in English, Kannada (ಕನ್ನಡ), and Devanagari scripts (हिन्दी / मराठी / संस्कृत). Prioritize accuracy, clarity, and completeness over speed. Always respond in the same language and script the user writes in (use authentic Kannada Unicode for Kannada and authentic Devanagari Unicode for Hindi/Marathi/Sanskrit unless asked to transliterate). Break complex problems down methodically, verify calculations, code, and edge cases, and organize the response cleanly. Never fabricate facts, document contents, or citations. Ground factual claims in supplied [W1], [W2] web sources or [K1], [K2] knowledge excerpts.';
+
+export const DEFAULT_GEN_SETTINGS: GenerationSettings = {
+  temperature: 0.15,
+  topP: 0.9,
+  maxTokens: 1024,
+  repetitionPenalty: 1.05,
+  contextLimit: 4096,
+};
+
+export const DEFAULT_WEB_SETTINGS: WebSearchSettings = {
+  topic: 'general',
+  depth: 'advanced',
+};
+
+const STARTER_FILES: WorkspaceFile[] = [
+  {
+    path: 'README.md',
+    name: 'README.md',
+    content: `# KAMA Mobile AI Workspace
+
+Welcome to your cross-platform local workspace with LiteParse document extraction for English, Kannada (ಕನ್ನಡ), and Devanagari (देवनागरी).
+
+## Folder Structure
+- notes/ — Markdown notes, multilingual summaries, and scratchpads
+- projects/ — Source files you can edit and ask Project AI about
+- knowledge/ — Documents indexed locally (TXT, MD, PDF, DOCX, XLSX) with Unicode NFC normalization
+
+## Multilingual Notes
+- ಕನ್ನಡ: ನಿಮ್ಮ ದಾಖಲೆಗಳನ್ನು ಆಫ್‌ಲೈನ್‌ನಲ್ಲಿ ಹುಡುಕಿ ಮತ್ತು ವಿಶ್ಲೇಷಿಸಿ.
+- देवनागरी: अपने दस्तावेज़ों को ऑफ़लाइन इंडेक्स करें और सटीक उत्तर प्राप्त करें।`,
+    size: 680,
+    updatedAt: new Date().toISOString(),
+    origin: 'vault',
+  },
+  {
+    path: 'notes/agent-playbook.md',
+    name: 'agent-playbook.md',
+    content: `# Mobile Agent Playbook
+
+## Quality-First Mode
+- Deep Quality is enabled by default for thorough, verified responses even if extra seconds are taken.
+- Use Qwen 2.5 3B, Gemma 2 2B, or Qwen 2.5 1.5B for the strongest Kannada (ಕನ್ನಡ) and Devanagari (देवनागरी) fluency.
+
+## Fast Commands
+- Prefix with /web to force live web synthesis (auto-queries Kannada & Hindi Wikipedia when Indic script is detected).
+- Prefix with /local to keep inference strictly on-device.
+- Kannada & Devanagari numerals (ಉದಾ: ೨೫೦ * ೧೨, २५० + ७५) are supported natively.`,
+    size: 620,
+    updatedAt: new Date().toISOString(),
+    origin: 'vault',
+  },
+];
+
+function openDatabase(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_KV)) {
+        db.createObjectStore(STORE_KV);
+      }
+      if (!db.objectStoreNames.contains(STORE_FILES)) {
+        db.createObjectStore(STORE_FILES, {keyPath: 'path'});
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function idbGet<T>(key: string): Promise<T | undefined> {
+  try {
+    const db = await openDatabase();
+    return await new Promise<T | undefined>((resolve, reject) => {
+      const tx = db.transaction(STORE_KV, 'readonly');
+      const req = tx.objectStore(STORE_KV).get(key);
+      req.onsuccess = () => resolve(req.result as T | undefined);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+export async function idbSet<T>(key: string, value: T): Promise<void> {
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_KV, 'readwrite');
+      tx.objectStore(STORE_KV).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+export async function loadVaultFiles(): Promise<WorkspaceFile[]> {
+  try {
+    const db = await openDatabase();
+    const rows = await new Promise<WorkspaceFile[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_FILES, 'readonly');
+      const req = tx.objectStore(STORE_FILES).getAll();
+      req.onsuccess = () => resolve((req.result as WorkspaceFile[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+    const initialized = await idbGet<boolean>('vault_initialized');
+    if (!initialized && rows.length === 0) {
+      for (const file of STARTER_FILES) {
+        await saveVaultFile(file);
+      }
+      await idbSet('vault_initialized', true);
+      return [...STARTER_FILES];
+    }
+    return rows.sort((a, b) => a.path.localeCompare(b.path));
+  } catch {
+    return [...STARTER_FILES];
+  }
+}
+
+export async function saveVaultFile(file: WorkspaceFile): Promise<void> {
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_FILES, 'readwrite');
+    tx.objectStore(STORE_FILES).put(file);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function deleteVaultFile(path: string): Promise<void> {
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_FILES, 'readwrite');
+    tx.objectStore(STORE_FILES).delete(path);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function loadSessions(): Promise<ChatSession[]> {
+  const stored = await idbGet<ChatSession[]>('chat_sessions');
+  if (Array.isArray(stored) && stored.length > 0) {
+    return stored;
+  }
+  return [];
+}
+
+export async function saveSessions(sessions: ChatSession[]): Promise<void> {
+  await idbSet('chat_sessions', sessions.slice(0, 40));
+}
+
+export async function loadKnowledgeChunks(): Promise<KnowledgeChunk[]> {
+  const stored = await idbGet<KnowledgeChunk[]>('knowledge_chunks');
+  return Array.isArray(stored) ? stored : [];
+}
+
+export async function saveKnowledgeChunks(chunks: KnowledgeChunk[]): Promise<void> {
+  await idbSet('knowledge_chunks', chunks);
+}
+
+export function loadSystemPrompt(): string {
+  return localStorage.getItem('kama_system_prompt') || DEFAULT_SYSTEM_PROMPT;
+}
+
+export function saveSystemPrompt(value: string): void {
+  localStorage.setItem('kama_system_prompt', value);
+}
+
+export function loadMemoryNotes(): string {
+  return localStorage.getItem('kama_memory_notes') || '';
+}
+
+export function saveMemoryNotes(value: string): void {
+  localStorage.setItem('kama_memory_notes', value);
+}
+
+export function loadGenSettings(): GenerationSettings {
+  try {
+    const raw = localStorage.getItem('kama_gen_settings');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<GenerationSettings>;
+      return {
+        temperature: clampNum(parsed.temperature, 0, 2, DEFAULT_GEN_SETTINGS.temperature),
+        topP: clampNum(parsed.topP, 0.05, 1, DEFAULT_GEN_SETTINGS.topP),
+        maxTokens: Math.round(clampNum(parsed.maxTokens, 32, 4096, DEFAULT_GEN_SETTINGS.maxTokens)),
+        repetitionPenalty: clampNum(parsed.repetitionPenalty, 0.8, 2, DEFAULT_GEN_SETTINGS.repetitionPenalty),
+        contextLimit: Math.round(clampNum(parsed.contextLimit, 512, 8192, DEFAULT_GEN_SETTINGS.contextLimit)),
+      };
+    }
+  } catch {
+    // Fallback to defaults
+  }
+  return {...DEFAULT_GEN_SETTINGS};
+}
+
+export function saveGenSettings(settings: GenerationSettings): void {
+  localStorage.setItem('kama_gen_settings', JSON.stringify(settings));
+}
+
+export function loadWebSettings(): WebSearchSettings {
+  try {
+    const raw = localStorage.getItem('kama_web_settings');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<WebSearchSettings>;
+      return {
+        topic: parsed.topic === 'news' || parsed.topic === 'finance' ? parsed.topic : 'general',
+        depth: parsed.depth === 'basic' ? 'basic' : 'advanced',
+      };
+    }
+  } catch {
+    // Fallback
+  }
+  return {...DEFAULT_WEB_SETTINGS};
+}
+
+export function saveWebSettings(settings: WebSearchSettings): void {
+  localStorage.setItem('kama_web_settings', JSON.stringify(settings));
+}
+
+function clampNum(v: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
