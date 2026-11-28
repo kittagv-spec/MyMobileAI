@@ -15,8 +15,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'KAMA Mobile AI',
-          short_name: 'KAMA AI',
+          name: 'Kitta Mobile AI',
+          short_name: 'Kitta AI',
           description: 'Local-first Android & iOS AI agent with on-device WebGPU inference, workspace knowledge search, and fast web synthesis.',
           theme_color: '#0F766E',
           background_color: '#0B0D11',

@@ -183,7 +183,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `kama-chat-${activeSession.id}.json`;
+    a.download = `kitta-chat-${activeSession.id}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
@@ -241,7 +241,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   Precision local AI, built for mobile.
                 </h1>
                 <p className="mt-2.5 text-sm sm:text-[15px] text-slate-600 dark:text-slate-400 max-w-xl leading-relaxed">
-                  KAMA prioritizes verified, well-structured answers over haste. Run on-device WebGPU
+                  Kitta prioritizes verified, well-structured answers over haste. Run on-device WebGPU
                   models offline, ground responses in your local Knowledge Base, or synthesize live web
                   sources.
                 </p>
@@ -445,7 +445,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 onKeyDown={handleKeyDown}
                 placeholder={
                   activeModelId
-                    ? 'Ask KAMA anything… (/web for live sources, /local for offline)'
+                    ? 'Ask Kitta anything… (/web for live sources, /local for offline)'
                     : 'Ask math, time, /web search, or load a local GPU model…'
                 }
                 className="flex-1 bg-transparent px-3 py-2.5 text-[15px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 resize-none focus:outline-none max-h-[140px]"

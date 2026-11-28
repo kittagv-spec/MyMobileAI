@@ -17,7 +17,8 @@ interface FilesViewProps {
   files: WorkspaceFile[];
   workspaceMode: 'vault' | 'fs-handle';
   workspaceName: string;
-  fsAccessSupported: boolean;
+  folderPickerSupported: boolean;
+  workspaceNotice?: string;
   activeModelId: string | null;
   isGenerating: boolean;
   projectAnswer: string;
@@ -34,7 +35,8 @@ export const FilesView: React.FC<FilesViewProps> = ({
   files,
   workspaceMode,
   workspaceName,
-  fsAccessSupported,
+  folderPickerSupported,
+  workspaceNotice,
   activeModelId,
   isGenerating,
   projectAnswer,
@@ -157,7 +159,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
             <span>Import files</span>
           </button>
 
-          {fsAccessSupported && (
+          {folderPickerSupported && (
             <button
               type="button"
               onClick={() => void onConnectFolder()}
@@ -169,6 +171,12 @@ export const FilesView: React.FC<FilesViewProps> = ({
           )}
         </div>
       </div>
+
+      {workspaceNotice && (
+        <div className="px-4 lg:px-6 py-2.5 bg-amber-50/90 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-900/50 text-xs text-amber-900 dark:text-amber-200 shrink-0">
+          {workspaceNotice}
+        </div>
+      )}
 
       {/* Mobile Sub-Pane Switcher */}
       <div className="flex lg:hidden border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0D1016] px-3 py-1.5 gap-1 shrink-0">

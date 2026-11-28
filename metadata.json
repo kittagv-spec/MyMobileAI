@@ -1,5 +1,5 @@
 {
-  "name": "KAMA Mobile AI",
+  "name": "Kitta Mobile AI",
   "description": "Local-first cross-platform Android & iOS AI agent powered by on-device WebGPU inference, workspace knowledge search, and fast web synthesis.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

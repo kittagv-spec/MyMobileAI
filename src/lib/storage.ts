@@ -6,13 +6,13 @@ import type {
   WorkspaceFile,
 } from '../types';
 
-const DB_NAME = 'kama-mobile-ai-v5';
+const DB_NAME = 'kitta-mobile-ai-v5';
 const DB_VERSION = 1;
 const STORE_KV = 'kv';
 const STORE_FILES = 'files';
 
 export const DEFAULT_SYSTEM_PROMPT =
-  'You are KAMA Mobile AI, a high-precision local AI agent fluent in English, Kannada (ಕನ್ನಡ), and Devanagari scripts (हिन्दी / मराठी / संस्कृत). Prioritize accuracy, clarity, and completeness over speed. Always respond in the same language and script the user writes in (use authentic Kannada Unicode for Kannada and authentic Devanagari Unicode for Hindi/Marathi/Sanskrit unless asked to transliterate). Break complex problems down methodically, verify calculations, code, and edge cases, and organize the response cleanly. Never fabricate facts, document contents, or citations. Ground factual claims in supplied [W1], [W2] web sources or [K1], [K2] knowledge excerpts.';
+  'You are Kitta Mobile AI, a high-precision local AI agent fluent in English, Kannada (ಕನ್ನಡ), and Devanagari scripts (हिन्दी / मराठी / संस्कृत). Prioritize accuracy, clarity, and completeness over speed. Always respond in the same language and script the user writes in (use authentic Kannada Unicode for Kannada and authentic Devanagari Unicode for Hindi/Marathi/Sanskrit unless asked to transliterate). Break complex problems down methodically, verify calculations, code, and edge cases, and organize the response cleanly. Never fabricate facts, document contents, or citations. Ground factual claims in supplied [W1], [W2] web sources or [K1], [K2] knowledge excerpts.';
 
 export const DEFAULT_GEN_SETTINGS: GenerationSettings = {
   temperature: 0.15,
@@ -31,7 +31,7 @@ const STARTER_FILES: WorkspaceFile[] = [
   {
     path: 'README.md',
     name: 'README.md',
-    content: `# KAMA Mobile AI Workspace
+    content: `# Kitta Mobile AI Workspace
 
 Welcome to your cross-platform local workspace with LiteParse document extraction for English, Kannada (ಕನ್ನಡ), and Devanagari (देवनागरी).
 
@@ -43,7 +43,7 @@ Welcome to your cross-platform local workspace with LiteParse document extractio
 ## Multilingual Notes
 - ಕನ್ನಡ: ನಿಮ್ಮ ದಾಖಲೆಗಳನ್ನು ಆಫ್‌ಲೈನ್‌ನಲ್ಲಿ ಹುಡುಕಿ ಮತ್ತು ವಿಶ್ಲೇಷಿಸಿ.
 - देवनागरी: अपने दस्तावेज़ों को ऑफ़लाइन इंडेक्स करें और सटीक उत्तर प्राप्त करें।`,
-    size: 680,
+    size: 685,
     updatedAt: new Date().toISOString(),
     origin: 'vault',
   },
@@ -176,24 +176,24 @@ export async function saveKnowledgeChunks(chunks: KnowledgeChunk[]): Promise<voi
 }
 
 export function loadSystemPrompt(): string {
-  return localStorage.getItem('kama_system_prompt') || DEFAULT_SYSTEM_PROMPT;
+  return localStorage.getItem('kitta_system_prompt') || DEFAULT_SYSTEM_PROMPT;
 }
 
 export function saveSystemPrompt(value: string): void {
-  localStorage.setItem('kama_system_prompt', value);
+  localStorage.setItem('kitta_system_prompt', value);
 }
 
 export function loadMemoryNotes(): string {
-  return localStorage.getItem('kama_memory_notes') || '';
+  return localStorage.getItem('kitta_memory_notes') || '';
 }
 
 export function saveMemoryNotes(value: string): void {
-  localStorage.setItem('kama_memory_notes', value);
+  localStorage.setItem('kitta_memory_notes', value);
 }
 
 export function loadGenSettings(): GenerationSettings {
   try {
-    const raw = localStorage.getItem('kama_gen_settings');
+    const raw = localStorage.getItem('kitta_gen_settings');
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<GenerationSettings>;
       return {
@@ -211,12 +211,12 @@ export function loadGenSettings(): GenerationSettings {
 }
 
 export function saveGenSettings(settings: GenerationSettings): void {
-  localStorage.setItem('kama_gen_settings', JSON.stringify(settings));
+  localStorage.setItem('kitta_gen_settings', JSON.stringify(settings));
 }
 
 export function loadWebSettings(): WebSearchSettings {
   try {
-    const raw = localStorage.getItem('kama_web_settings');
+    const raw = localStorage.getItem('kitta_web_settings');
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<WebSearchSettings>;
       return {
@@ -231,7 +231,7 @@ export function loadWebSettings(): WebSearchSettings {
 }
 
 export function saveWebSettings(settings: WebSearchSettings): void {
-  localStorage.setItem('kama_web_settings', JSON.stringify(settings));
+  localStorage.setItem('kitta_web_settings', JSON.stringify(settings));
 }
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {

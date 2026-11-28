@@ -1,6 +1,6 @@
-# KAMA Mobile AI — Android APK & iOS Packaging Guide
+# Kitta Mobile AI — Android APK & iOS Packaging Guide
 
-This guide covers installing the prebuilt Android APK, rebuilding the APK locally from source, and packaging KAMA Mobile AI for iOS.
+This guide covers installing the prebuilt Android APK, rebuilding the APK locally from source, and packaging Kitta Mobile AI for iOS.
 
 ---
 
@@ -8,20 +8,20 @@ This guide covers installing the prebuilt Android APK, rebuilding the APK locall
 
 A signed, zipaligned Android APK is ready at the repository root:
 
-- **File:** `kama-mobile-ai.apk`
-- **Package ID:** `ai.kama.mobile`
-- **Version:** `5.0.0` (versionCode `500`)
+- **File:** `kitta-mobile-ai.apk`
+- **Package ID:** `ai.kitta.mobile`
+- **Version:** `5.1.0` (versionCode `510`)
 - **Compatibility:** Android 8.0+ (`minSdkVersion 26`, `targetSdkVersion 34`)
 - **Signatures:** Verified APK Signature Scheme v2 & v3
-- **Runtime Host:** Native `MainActivity.java` serving the compiled web bundle locally over `https://kama.local/` with hardware acceleration, persistent IndexedDB storage, standalone Kannada/Devanagari/English Wikipedia fallback, and native Android multi-file picker (`onShowFileChooser`).
+- **Runtime Host:** Native `MainActivity.java` serving the compiled web bundle locally over `https://kitta.local/` with hardware acceleration, persistent IndexedDB storage, standalone Kannada/Devanagari/English Wikipedia fallback, a native `KittaAndroid` folder-only Storage Access Framework bridge (`ACTION_OPEN_DOCUMENT_TREE`), and multi-file chooser (`onShowFileChooser`).
 
 ### Installing on an Android Phone
-1. Transfer `kama-mobile-ai.apk` to your phone (or open the running app and tap **Setup → Download Android APK**).
+1. Transfer `kitta-mobile-ai.apk` to your phone (or open the web app and tap **Setup → Download Android APK**).
 2. Tap the `.apk` file to install. If prompted, allow **Install unknown apps** for your browser or file manager.
 
 ---
 
-## 2. Rebuilding `kama-mobile-ai.apk` from Source
+## 2. Rebuilding `kitta-mobile-ai.apk` from Source
 
 ### Prerequisites
 - Node.js 20+
@@ -36,7 +36,7 @@ npm run build
 ANDROID_SDK_ROOT=/path/to/android-sdk bash scripts/build-apk.sh
 ```
 
-The script compiles resources, packages `dist/` into `assets/www/`, generates mipmap launcher icons from the KAMA artwork, compiles `MainActivity.java` to `classes.dex`, zipaligns, signs using an ephemeral keystore in `/tmp`, and verifies the signature with `apksigner verify`.
+The script compiles resources, packages `dist/` into `assets/www/`, generates mipmap launcher icons from the Kitta artwork, compiles `MainActivity.java` to `classes.dex`, zipaligns, signs using an ephemeral keystore in `/tmp`, and verifies the signature with `apksigner verify`.
 
 ### Optional: Building with Capacitor + Android Studio
 If you prefer managing a full Gradle project in Android Studio:
@@ -53,7 +53,7 @@ npx cap open android
 ## 3. iOS Installation & Xcode Packaging
 
 ### Instant iOS Install (No Mac Required)
-1. Open the hosted KAMA Mobile AI URL in **Safari** on iPhone or iPad.
+1. Open the hosted Kitta Mobile AI URL in **Safari** on iPhone or iPad.
 2. Tap the **Share** button → **Add to Home Screen**.
 3. Launch fullscreen with offline service worker caching and the built-in IndexedDB **Device Vault**.
 

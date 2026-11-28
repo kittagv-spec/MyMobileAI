@@ -360,13 +360,13 @@ export async function scanLocalWorkspaceModels(
       if (handle.kind !== 'directory') continue;
       const dirHandle = handle as FileSystemDirectoryHandle;
       try {
-        const manifestHandle = await dirHandle.getFileHandle('kama-model.json', {create: false});
+        const manifestHandle = await dirHandle.getFileHandle('kitta-model.json', {create: false});
         const text = await (await manifestHandle.getFile()).text();
         const parsed = JSON.parse(text) as {model_id?: string; source?: string};
         if (!parsed.model_id) {
           packages.push({
             folderName,
-            error: 'kama-model.json is missing model_id.',
+            error: 'kitta-model.json is missing model_id.',
           });
         } else {
           packages.push({
@@ -378,7 +378,7 @@ export async function scanLocalWorkspaceModels(
       } catch (err) {
         packages.push({
           folderName,
-          error: err instanceof Error ? err.message : 'Unable to read kama-model.json',
+          error: err instanceof Error ? err.message : 'Unable to read kitta-model.json',
         });
       }
     }

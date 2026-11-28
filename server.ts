@@ -90,14 +90,14 @@ async function searchWithPublicWeb(query: string): Promise<WebSearchResponse> {
     fetch(
       `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`,
       {
-        headers: {'User-Agent': 'KAMA-Mobile-AI/5.0'},
+        headers: {'User-Agent': 'Kitta-Mobile-AI/5.1'},
         signal: AbortSignal.timeout(8000),
       },
     ).then((r) => (r.ok ? r.json() : null)),
     fetch(
       `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=3&format=json&origin=*`,
       {
-        headers: {'User-Agent': 'KAMA-Mobile-AI/5.0'},
+        headers: {'User-Agent': 'Kitta-Mobile-AI/5.1'},
         signal: AbortSignal.timeout(8000),
       },
     ).then((r) => (r.ok ? r.json() : null)),
@@ -176,14 +176,14 @@ async function startServer() {
   const app = express();
   app.use(express.json({limit: '1mb'}));
 
-  app.get('/kama-mobile-ai.apk', (_req, res) => {
-    const apkPath = path.resolve(__dirname, 'kama-mobile-ai.apk');
+  app.get('/kitta-mobile-ai.apk', (_req, res) => {
+    const apkPath = path.resolve(__dirname, 'kitta-mobile-ai.apk');
     if (!fs.existsSync(apkPath)) {
       res.status(404).json({error: 'APK not built yet.'});
       return;
     }
     res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-    res.setHeader('Content-Disposition', 'attachment; filename="kama-mobile-ai.apk"');
+    res.setHeader('Content-Disposition', 'attachment; filename="kitta-mobile-ai.apk"');
     res.sendFile(apkPath);
   });
 
@@ -242,7 +242,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`KAMA Mobile AI server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Kitta Mobile AI server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

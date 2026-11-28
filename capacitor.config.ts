@@ -1,8 +1,8 @@
 // Capacitor configuration for compiling native Android (.apk) and iOS (.ipa) packages
 // See MOBILE_BUILD.md for local Android Studio / Xcode packaging steps.
 const config = {
-  appId: 'ai.kama.mobile',
-  appName: 'KAMA Mobile AI',
+  appId: 'ai.kitta.mobile',
+  appName: 'Kitta Mobile AI',
   webDir: 'dist',
   bundledWebRuntime: false,
   server: {

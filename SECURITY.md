@@ -1,4 +1,4 @@
-# Security Policy
+# Security Policy — Kitta Mobile AI
 
 ## Local-First Privacy Architecture
 - **On-Device Storage:** Conversations, persistent memory, Device Vault files, and Knowledge Base chunks remain stored locally in on-device IndexedDB and browser storage.

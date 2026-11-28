@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SDK_DIR="${ANDROID_SDK_ROOT:-/tmp/android-sdk}"
 BUILD_TOOLS="$SDK_DIR/build-tools/34.0.0"
 PLATFORM_JAR="$SDK_DIR/platforms/android-34/android.jar"
-WORK_DIR="/tmp/kama-apk-build"
+WORK_DIR="/tmp/kitta-apk-build"
 
 if [ ! -f "$PLATFORM_JAR" ] || [ ! -x "$BUILD_TOOLS/aapt2" ]; then
   echo "Android SDK 34 not found at $SDK_DIR" >&2
@@ -18,15 +18,14 @@ mkdir -p "$WORK_DIR"/{res/mipmap-hdpi,res/mipmap-xhdpi,res/mipmap-xxhdpi,res/mip
 # 1. Copy compiled web bundle into assets/www
 cp -r "$ROOT_DIR/dist/"* "$WORK_DIR/assets/www/"
 
-# 2. Copy Android resources and launcher icons (use generated KAMA PNG icons)
+# 2. Copy Android resources and launcher icons
 cp "$ROOT_DIR/android-src/res/values/styles.xml" "$WORK_DIR/res/values/styles.xml"
 cp "$ROOT_DIR/public/pwa-192x192.png" "$WORK_DIR/res/mipmap-hdpi/ic_launcher.png"
 cp "$ROOT_DIR/public/pwa-192x192.png" "$WORK_DIR/res/mipmap-xhdpi/ic_launcher.png"
 cp "$ROOT_DIR/public/pwa-512x512.png" "$WORK_DIR/res/mipmap-xxhdpi/ic_launcher.png"
 cp "$ROOT_DIR/public/pwa-512x512.png" "$WORK_DIR/res/mipmap-xxxhdpi/ic_launcher.png"
 
-# If ImageMagick or Python/Java ImageIO can render the generated JPG icon into crisp PNG mipmaps, use it!
-if command -v java >/dev/null 2>&1 && [ -f "$ROOT_DIR/src/assets/images/kama_mobile_ai_icon_1795865602533.jpg" ]; then
+if command -v java >/dev/null 2>&1 && [ -f "$ROOT_DIR/src/assets/images/kitta_mobile_ai_icon.jpg" ]; then
   cat > "$WORK_DIR/ResizeIcon.java" <<'EOF'
 import java.awt.*;
 import java.awt.geom.RoundRectangle2D;
@@ -55,7 +54,7 @@ public class ResizeIcon {
 EOF
   javac "$WORK_DIR/ResizeIcon.java"
   java -Djava.awt.headless=true -cp "$WORK_DIR" ResizeIcon \
-    "$ROOT_DIR/src/assets/images/kama_mobile_ai_icon_1795865602533.jpg" \
+    "$ROOT_DIR/src/assets/images/kitta_mobile_ai_icon.jpg" \
     "$WORK_DIR/res" || true
 fi
 
@@ -73,7 +72,7 @@ fi
 javac -source 11 -target 11 \
   -classpath "$PLATFORM_JAR" \
   -d "$WORK_DIR/classes" \
-  "$ROOT_DIR/android-src/src/ai/kama/mobile/MainActivity.java" \
+  "$ROOT_DIR/android-src/src/ai/kitta/mobile/MainActivity.java" \
   $(find "$WORK_DIR/gen" -name "*.java")
 
 "$BUILD_TOOLS/d8" \
@@ -89,28 +88,28 @@ javac -source 11 -target 11 \
 "$BUILD_TOOLS/zipalign" -f -p 4 "$WORK_DIR/unsigned.apk" "$WORK_DIR/aligned.apk"
 
 # 7. Sign APK with ephemeral build keystore in /tmp (never committed to repo)
-KEYSTORE="/tmp/kama-ephemeral-signing.keystore"
+KEYSTORE="/tmp/kitta-ephemeral-signing.keystore"
 if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
-    -storepass kamamobileai \
-    -alias kama \
-    -keypass kamamobileai \
+    -storepass kittamobileai \
+    -alias kitta \
+    -keypass kittamobileai \
     -keyalg RSA \
     -keysize 2048 \
     -validity 10000 \
-    -dname "CN=KAMA Mobile AI, OU=Mobile, O=KAMA, L=Bengaluru, ST=KA, C=IN" >/dev/null 2>&1
+    -dname "CN=Kitta Mobile AI, OU=Mobile, O=Kitta, L=Bengaluru, ST=KA, C=IN" >/dev/null 2>&1
 fi
 
 "$BUILD_TOOLS/apksigner" sign \
   --v4-signing-enabled false \
   --ks "$KEYSTORE" \
-  --ks-pass pass:kamamobileai \
-  --key-pass pass:kamamobileai \
-  --ks-key-alias kama \
-  --out "$ROOT_DIR/kama-mobile-ai.apk" \
+  --ks-pass pass:kittamobileai \
+  --key-pass pass:kittamobileai \
+  --ks-key-alias kitta \
+  --out "$ROOT_DIR/kitta-mobile-ai.apk" \
   "$WORK_DIR/aligned.apk"
 
 # 8. Verify APK signature
-"$BUILD_TOOLS/apksigner" verify --verbose "$ROOT_DIR/kama-mobile-ai.apk"
-ls -lh "$ROOT_DIR/kama-mobile-ai.apk"
+"$BUILD_TOOLS/apksigner" verify --verbose "$ROOT_DIR/kitta-mobile-ai.apk"
+ls -lh "$ROOT_DIR/kitta-mobile-ai.apk"

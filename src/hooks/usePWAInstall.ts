@@ -5,14 +5,41 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{outcome: 'accepted' | 'dismissed'; platform: string}>;
 }
 
+export interface KittaAndroidBridge {
+  isNativeApp?: () => boolean;
+  pickFolder?: (purpose: string) => void;
+  restoreSavedFolder?: () => void;
+  saveFile?: (relativePath: string, content: string) => boolean;
+}
+
+export function getKittaAndroidBridge(): KittaAndroidBridge | null {
+  const win = window as unknown as {KittaAndroid?: KittaAndroidBridge};
+  return win.KittaAndroid || null;
+}
+
+export function isRunningInsideNativeApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = getKittaAndroidBridge();
+  if (bridge?.isNativeApp?.()) return true;
+  if (window.location.hostname === 'kitta.local') return true;
+  const ua = window.navigator.userAgent || '';
+  if (/\bwv\b/i.test(ua) && /android/i.test(ua)) return true;
+  return false;
+}
+
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const [isInstalled, setIsInstalled] = useState(() => isRunningInsideNativeApp());
+  const [isNativeApp, setIsNativeApp] = useState(() => isRunningInsideNativeApp());
   const [isIOS, setIsIOS] = useState(false);
   const [isAndroid, setIsAndroid] = useState(false);
 
   useEffect(() => {
+    const native = isRunningInsideNativeApp();
+    setIsNativeApp(native);
+
     const isStandalone =
+      native ||
       window.matchMedia('(display-mode: standalone)').matches ||
       (window.navigator as unknown as {standalone?: boolean}).standalone === true;
     setIsInstalled(isStandalone);
@@ -58,6 +85,7 @@ export function usePWAInstall() {
   return {
     isInstallable: Boolean(deferredPrompt),
     isInstalled,
+    isNativeApp,
     isIOS,
     isAndroid,
     install,

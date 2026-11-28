@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="ai.kama.mobile"
-    android:versionCode="500"
-    android:versionName="5.0.0">
+    package="ai.kitta.mobile"
+    android:versionCode="510"
+    android:versionName="5.1.0">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -15,7 +15,7 @@
         android:allowBackup="true"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="KAMA Mobile AI"
+        android:label="Kitta Mobile AI"
         android:supportsRtl="true"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="false">

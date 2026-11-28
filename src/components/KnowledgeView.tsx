@@ -17,6 +17,7 @@ interface KnowledgeViewProps {
   chunks: KnowledgeChunk[];
   indexing: IndexingProgress;
   onImportFiles: (files: FileList) => Promise<void>;
+  onAddFolder: () => Promise<void>;
   onIndexWorkspace: () => Promise<void>;
   onStopIndexing: () => void;
   onClearIndex: () => Promise<void>;
@@ -26,13 +27,13 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
   chunks,
   indexing,
   onImportFiles,
+  onAddFolder,
   onIndexWorkspace,
   onStopIndexing,
   onClearIndex,
 }) => {
   const [query, setQuery] = useState('');
   const [showErrors, setShowErrors] = useState(false);
-  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
 
   const documentCount = useMemo(() => new Set(chunks.map((c) => c.source)).size, [chunks]);
@@ -66,20 +67,7 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Hidden inputs: folder picker for Android/Desktop + multi-file picker for iOS Safari */}
-            <input
-              ref={folderInputRef}
-              type="file"
-              multiple
-              {...({webkitdirectory: ''} as React.InputHTMLAttributes<HTMLInputElement>)}
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files?.length) {
-                  void onImportFiles(e.target.files);
-                  e.target.value = '';
-                }
-              }}
-            />
+            {/* Multi-file picker (iOS Safari, Android, Desktop) */}
             <input
               ref={filesInputRef}
               type="file"
@@ -107,7 +95,7 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
             <button
               type="button"
               disabled={indexing.active}
-              onClick={() => folderInputRef.current?.click()}
+              onClick={() => void onAddFolder()}
               className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#14171F] text-sm font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
             >
               <FolderPlus className="w-4 h-4" />
@@ -244,7 +232,7 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
             ) : (
               <div className="py-6 text-center text-sm text-slate-500 dark:text-slate-400">
                 <BookOpen className="w-6 h-6 mx-auto mb-2 opacity-50" />
-                <p>Enter a keyword or Indic phrase above to preview exact chunks KAMA will cite.</p>
+                <p>Enter a keyword or Indic phrase above to preview exact chunks Kitta will cite.</p>
               </div>
             )}
           </div>

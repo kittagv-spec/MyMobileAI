@@ -11,9 +11,14 @@ import {ChatView} from './components/ChatView';
 import {FilesView} from './components/FilesView';
 import {KnowledgeView} from './components/KnowledgeView';
 import {ModelsView} from './components/ModelsView';
+import appIconImg from './assets/images/kitta_mobile_ai_icon.jpg';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {SetupView} from './components/SetupView';
-import {useOnlineStatus} from './hooks/usePWAInstall';
+import {
+  getKittaAndroidBridge,
+  isRunningInsideNativeApp,
+  useOnlineStatus,
+} from './hooks/usePWAInstall';
 import {
   createChunksForDocument,
   extractTextFromFile,
@@ -21,6 +26,7 @@ import {
   isSupportedKnowledgeFile,
   searchKnowledgeIndex,
 } from './lib/knowledge';
+import {normalizeUnicodeText} from './lib/liteparse';
 import {
   deleteVaultFile,
   loadGenSettings,
@@ -74,7 +80,34 @@ import type {
   WorkspaceFile,
 } from './types';
 
-const APP_ICON_URL = '/src/assets/images/kama_mobile_ai_icon_1795865602533.jpg';
+const APP_ICON_URL = appIconImg;
+
+interface NativePickedFile {
+  path: string;
+  name: string;
+  size: number;
+  lastModified?: number;
+  encoding?: 'base64' | 'utf8';
+  content: string;
+}
+
+interface NativeFolderPayload {
+  purpose?: string;
+  folderName?: string;
+  treeUri?: string;
+  files?: NativePickedFile[];
+  skipped?: string[];
+  error?: string;
+}
+
+function decodeBase64ToFile(base64: string, name: string): File {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new File([bytes], name);
+}
 
 function createEmptySession(): ChatSession {
   const now = new Date().toISOString();
@@ -99,7 +132,7 @@ export default function App() {
   const isOnline = useOnlineStatus();
   const [activeTab, setActiveTab] = useState<TabId>('chat');
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    const saved = localStorage.getItem('kama_theme');
+    const saved = localStorage.getItem('kitta_theme');
     if (saved === 'dark' || saved === 'light') return saved;
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
@@ -126,8 +159,9 @@ export default function App() {
 
   // Workspace & Files state
   const [workspaceRoot, setWorkspaceRoot] = useState<FileSystemDirectoryHandle | null>(null);
-  const [workspaceName, setWorkspaceName] = useState('KAMA Device Vault');
+  const [workspaceName, setWorkspaceName] = useState('Kitta Device Vault');
   const [workspaceMode, setWorkspaceMode] = useState<'vault' | 'fs-handle'>('vault');
+  const [workspaceNotice, setWorkspaceNotice] = useState('');
   const [files, setFiles] = useState<WorkspaceFile[]>([]);
   const [projectAnswer, setProjectAnswer] = useState('');
 
@@ -153,7 +187,7 @@ export default function App() {
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle('dark', theme === 'dark');
-    localStorage.setItem('kama_theme', theme);
+    localStorage.setItem('kitta_theme', theme);
   }, [theme]);
 
   const refreshDiagnostics = useCallback(async () => {
@@ -197,6 +231,7 @@ export default function App() {
       if (mounted) {
         setCatalog(getFullModelCatalog());
         await refreshDiagnostics();
+        getKittaAndroidBridge()?.restoreSavedFolder?.();
       }
     })();
 
@@ -649,18 +684,166 @@ export default function App() {
     setLocalPackages(pkgs);
   }, [workspaceRoot]);
 
-  // Files & Workspace handlers
+  // Receive Android SAF folder selection results (ACTION_OPEN_DOCUMENT_TREE)
+  useEffect(() => {
+    const win = window as unknown as {
+      __kittaOnFolderPicked?: (jsonPayload: string) => void;
+    };
+
+    win.__kittaOnFolderPicked = (jsonPayload: string) => {
+      void (async () => {
+        try {
+          const payload = JSON.parse(jsonPayload) as NativeFolderPayload;
+          if (payload.error) {
+            if (payload.purpose === 'knowledge') {
+              setIndexing({
+                active: false,
+                current: 0,
+                total: 0,
+                label: 'Folder selection failed',
+                errors: [payload.error],
+              });
+            } else {
+              setWorkspaceNotice(payload.error);
+            }
+            return;
+          }
+
+          const pickedFiles = payload.files || [];
+          const folderTitle = payload.folderName || 'Connected Folder';
+
+          if (payload.purpose === 'knowledge') {
+            indexCancelRef.current = false;
+            const errors = [...(payload.skipped || [])];
+            const newChunksBySource = new Map<string, KnowledgeChunk[]>();
+            setIndexing({
+              active: true,
+              current: 0,
+              total: pickedFiles.length,
+              label: `Indexing folder "${folderTitle}"…`,
+              errors: [],
+            });
+
+            for (let i = 0; i < pickedFiles.length; i++) {
+              if (indexCancelRef.current) break;
+              const item = pickedFiles[i];
+              setIndexing({
+                active: true,
+                current: i + 1,
+                total: pickedFiles.length,
+                label: `Indexing ${item.path}`,
+                errors: [...errors],
+              });
+              try {
+                const lower = item.name.toLowerCase();
+                let text = '';
+                if (item.encoding === 'base64') {
+                  text = await extractTextFromFile(decodeBase64ToFile(item.content, item.name));
+                } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+                  text = await extractTextFromFile(new File([item.content], item.name, {type: 'text/html'}));
+                } else {
+                  text = normalizeUnicodeText(item.content);
+                }
+                if (!text.trim()) {
+                  errors.push(`${item.path}: Empty or unreadable text`);
+                  continue;
+                }
+                newChunksBySource.set(item.path, createChunksForDocument(item.path, text));
+              } catch (err) {
+                errors.push(`${item.path}: ${err instanceof Error ? err.message : String(err)}`);
+              }
+            }
+
+            setKnowledgeChunks((prev) => {
+              const remaining = prev.filter((c) => !newChunksBySource.has(c.source));
+              const added = [...newChunksBySource.values()].flat();
+              const merged = [...remaining, ...added];
+              void saveKnowledgeChunks(merged);
+              return merged;
+            });
+
+            setIndexing({
+              active: false,
+              current: pickedFiles.length,
+              total: pickedFiles.length,
+              label: indexCancelRef.current
+                ? 'Indexing stopped'
+                : `Indexed folder "${folderTitle}"`,
+              errors,
+            });
+            return;
+          }
+
+          // Workspace folder mode
+          setWorkspaceNotice('');
+          setWorkspaceRoot(null);
+          setWorkspaceName(folderTitle);
+          setWorkspaceMode('fs-handle');
+
+          const converted: WorkspaceFile[] = [];
+          for (const item of pickedFiles) {
+            try {
+              const lower = item.name.toLowerCase();
+              let text = '';
+              if (item.encoding === 'base64') {
+                text = await extractTextFromFile(decodeBase64ToFile(item.content, item.name));
+              } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+                text = await extractTextFromFile(new File([item.content], item.name, {type: 'text/html'}));
+              } else {
+                text = normalizeUnicodeText(item.content);
+              }
+              converted.push({
+                path: item.path,
+                name: item.name,
+                content: text,
+                size: item.size,
+                updatedAt: new Date(item.lastModified || Date.now()).toISOString(),
+                origin: 'fs-handle',
+              });
+            } catch {
+              // Skip unreadable file
+            }
+          }
+
+          setFiles(converted.sort((a, b) => a.path.localeCompare(b.path)));
+        } catch (err) {
+          setWorkspaceNotice(
+            `Could not read selected folder: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      })();
+    };
+
+    return () => {
+      delete win.__kittaOnFolderPicked;
+    };
+  }, []);
+
+  // Files & Workspace handlers (Strictly folder-only selection)
   const handleConnectFolder = useCallback(async () => {
+    setWorkspaceNotice('');
+    const bridge = getKittaAndroidBridge();
+    if (bridge?.pickFolder) {
+      bridge.pickFolder('workspace');
+      return;
+    }
+
     const picker = (window as unknown as {showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>})
       .showDirectoryPicker;
-    if (!picker) return;
+    if (!picker) {
+      setWorkspaceNotice(
+        'Folder selection requires the Kitta Android app or Desktop Chrome/Edge. Use "Import files" in this browser.',
+      );
+      return;
+    }
+
     try {
       const dir = await picker();
       setWorkspaceRoot(dir);
       setWorkspaceName(dir.name || 'Connected Folder');
       setWorkspaceMode('fs-handle');
 
-      // Read top-level & 2-level text files safely
+      // Read top-level & nested text/document files safely
       const collected: WorkspaceFile[] = [];
       async function scanDir(handle: FileSystemDirectoryHandle, prefix = '', depth = 0) {
         if (depth > 3 || collected.length >= 120) return;
@@ -694,9 +877,7 @@ export default function App() {
       }
 
       await scanDir(dir);
-      if (collected.length > 0) {
-        setFiles(collected.sort((a, b) => a.path.localeCompare(b.path)));
-      }
+      setFiles(collected.sort((a, b) => a.path.localeCompare(b.path)));
       const pkgs = await scanLocalWorkspaceModels(dir);
       setLocalPackages(pkgs);
     } catch {
@@ -750,7 +931,10 @@ export default function App() {
   const handleSaveFile = useCallback(
     async (path: string, content: string) => {
       const existing = files.find((f) => f.path === path);
-      if (existing?.origin === 'fs-handle' && workspaceRoot) {
+      const bridge = getKittaAndroidBridge();
+      if (existing?.origin === 'fs-handle' && bridge?.saveFile) {
+        bridge.saveFile(path, content);
+      } else if (existing?.origin === 'fs-handle' && workspaceRoot) {
         try {
           const parts = path.split('/');
           let cur: FileSystemDirectoryHandle = workspaceRoot;
@@ -835,7 +1019,7 @@ export default function App() {
           question,
           evidence,
           header:
-            'You are KAMA Project AI. Answer accurately using the active file and local knowledge excerpts. Cite [K1], [K2] when referencing knowledge chunks. Never invent files or APIs.\n\n',
+            'You are Kitta Project AI. Answer accurately using the active file and local knowledge excerpts. Cite [K1], [K2] when referencing knowledge chunks. Never invent files or APIs.\n\n',
           systemPrompt,
           memoryNotes,
           genSettings,
@@ -937,6 +1121,109 @@ export default function App() {
     });
   }, []);
 
+  const handleAddKnowledgeFolder = useCallback(async () => {
+    const bridge = getKittaAndroidBridge();
+    if (bridge?.pickFolder) {
+      bridge.pickFolder('knowledge');
+      return;
+    }
+
+    const picker = (window as unknown as {showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>})
+      .showDirectoryPicker;
+    if (!picker) {
+      setIndexing({
+        active: false,
+        current: 0,
+        total: 0,
+        label: 'Folder picker unavailable',
+        errors: [
+          'Folder selection requires the Kitta Android app or Desktop Chrome/Edge. Use "Add files" in this browser.',
+        ],
+      });
+      return;
+    }
+
+    try {
+      const dir = await picker();
+      indexCancelRef.current = false;
+      const errors: string[] = [];
+      const scannedFiles: Array<{rel: string; file: File}> = [];
+
+      async function walk(handle: FileSystemDirectoryHandle, prefix = '', depth = 0) {
+        if (depth > 4 || scannedFiles.length >= 200) return;
+        const iter = (
+          handle as unknown as {entries: () => AsyncIterable<[string, FileSystemHandle]>}
+        ).entries();
+        for await (const [name, entry] of iter) {
+          if (name.startsWith('.') || name === 'node_modules' || name === 'dist' || name === 'build') {
+            continue;
+          }
+          const rel = prefix ? `${prefix}/${name}` : name;
+          if (entry.kind === 'directory') {
+            await walk(entry as FileSystemDirectoryHandle, rel, depth + 1);
+          } else if (isSupportedKnowledgeFile(name)) {
+            try {
+              const f = await (entry as FileSystemFileHandle).getFile();
+              scannedFiles.push({rel, file: f});
+            } catch {
+              errors.push(`${rel}: Unable to read file`);
+            }
+          }
+        }
+      }
+
+      await walk(dir);
+      const newChunksBySource = new Map<string, KnowledgeChunk[]>();
+      setIndexing({
+        active: true,
+        current: 0,
+        total: scannedFiles.length,
+        label: `Indexing folder "${dir.name}"…`,
+        errors: [],
+      });
+
+      for (let i = 0; i < scannedFiles.length; i++) {
+        if (indexCancelRef.current) break;
+        const {rel, file} = scannedFiles[i];
+        setIndexing({
+          active: true,
+          current: i + 1,
+          total: scannedFiles.length,
+          label: `Indexing ${rel}`,
+          errors: [...errors],
+        });
+        try {
+          const text = await extractTextFromFile(file);
+          if (!text.trim()) {
+            errors.push(`${rel}: Empty or unreadable text`);
+            continue;
+          }
+          newChunksBySource.set(rel, createChunksForDocument(rel, text));
+        } catch (err) {
+          errors.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      setKnowledgeChunks((prev) => {
+        const remaining = prev.filter((c) => !newChunksBySource.has(c.source));
+        const added = [...newChunksBySource.values()].flat();
+        const merged = [...remaining, ...added];
+        void saveKnowledgeChunks(merged);
+        return merged;
+      });
+
+      setIndexing({
+        active: false,
+        current: scannedFiles.length,
+        total: scannedFiles.length,
+        label: indexCancelRef.current ? 'Indexing stopped' : `Indexed folder "${dir.name}"`,
+        errors,
+      });
+    } catch {
+      // User cancelled picker
+    }
+  }, []);
+
   const handleIndexWorkspaceFiles = useCallback(async () => {
     if (!files.length) return;
     setIndexing({
@@ -994,7 +1281,11 @@ export default function App() {
     [activeSessionId],
   );
 
-  const activeNavTitle = NAV_ITEMS.find((n) => n.id === activeTab)?.label || 'KAMA Mobile AI';
+  const folderPickerSupported = Boolean(
+    diagnostics?.fsAccessSupported ||
+      'showDirectoryPicker' in window ||
+      isRunningInsideNativeApp(),
+  );
 
   return (
     <div className="h-[100dvh] w-full flex flex-col lg:flex-row overflow-hidden bg-[#F7F8FA] dark:bg-[#0B0D11] text-[#111318] dark:text-[#F1F3F6]">
@@ -1004,7 +1295,7 @@ export default function App() {
           {!iconFailed ? (
             <img
               src={APP_ICON_URL}
-              alt="KAMA Mobile AI"
+              alt="Kitta Mobile AI"
               referrerPolicy="no-referrer"
               onError={() => setIconFailed(true)}
               className="w-9 h-9 rounded-xl object-cover shadow-xs shrink-0"
@@ -1015,7 +1306,7 @@ export default function App() {
             </div>
           )}
           <span className="font-display font-bold text-base tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
-            KAMA Mobile AI
+            Kitta Mobile AI
           </span>
         </div>
 
@@ -1054,32 +1345,8 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Mobile Compact Sticky Top App Bar (52px height) */}
-      <header className="lg:hidden sticky top-0 z-30 h-[52px] pt-safe px-4 bg-white/90 dark:bg-[#11141B]/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          {!iconFailed ? (
-            <img
-              src={APP_ICON_URL}
-              alt="KAMA Mobile AI"
-              referrerPolicy="no-referrer"
-              onError={() => setIconFailed(true)}
-              className="w-7 h-7 rounded-lg object-cover shrink-0"
-            />
-          ) : (
-            <div className="w-7 h-7 rounded-lg bg-teal-700 text-white font-display font-bold text-xs flex items-center justify-center shrink-0">
-              K
-            </div>
-          )}
-          <span className="font-display font-bold text-base text-slate-900 dark:text-white truncate">
-            {activeTab === 'chat' ? 'KAMA AI' : activeNavTitle}
-          </span>
-        </div>
-
-        <PWAInstallButton compact />
-      </header>
-
-      {/* Main Content Area */}
-      <main className="flex-1 min-h-0 min-w-0 overflow-hidden pb-[68px] lg:pb-0">
+      {/* Main Content Area (No redundant mobile top bar) */}
+      <main className="flex-1 min-h-0 min-w-0 overflow-hidden pt-safe pb-[68px] lg:pt-0 lg:pb-0">
         {activeTab === 'chat' && (
           <ChatView
             sessions={sessions}
@@ -1128,7 +1395,8 @@ export default function App() {
             files={files}
             workspaceMode={workspaceMode}
             workspaceName={workspaceName}
-            fsAccessSupported={diagnostics?.fsAccessSupported ?? 'showDirectoryPicker' in window}
+            folderPickerSupported={folderPickerSupported}
+            workspaceNotice={workspaceNotice}
             activeModelId={activeModelId}
             isGenerating={isGenerating}
             projectAnswer={projectAnswer}
@@ -1147,6 +1415,7 @@ export default function App() {
             chunks={knowledgeChunks}
             indexing={indexing}
             onImportFiles={handleImportKnowledgeFiles}
+            onAddFolder={handleAddKnowledgeFolder}
             onIndexWorkspace={handleIndexWorkspaceFiles}
             onStopIndexing={() => {
               indexCancelRef.current = true;

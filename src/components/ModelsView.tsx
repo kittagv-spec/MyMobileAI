@@ -247,7 +247,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                   <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                     Models loaded above are automatically cached in browser storage for offline reuse on
                     both Android and iOS. On Android/Desktop Chromium, you can also connect a physical
-                    KAMA workspace folder to scan local <code className="font-mono">models/</code>{' '}
+                    Kitta workspace folder to scan local <code className="font-mono">models/</code>{' '}
                     packages.
                   </p>
                   <button

@@ -7,10 +7,16 @@ interface PWAInstallButtonProps {
 }
 
 export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({compact = false}) => {
-  const {isInstallable, isInstalled, isIOS, isAndroid, install} = usePWAInstall();
+  const {isInstallable, isInstalled, isNativeApp, isIOS, isAndroid, install} = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
-  if (isInstalled) {
+  // Never show install prompts inside an installed APK or standalone PWA
+  if (isInstalled || isNativeApp) {
+    return null;
+  }
+
+  // Only render when browser natively offers install or on iOS Safari
+  if (!isInstallable && !isIOS) {
     return null;
   }
 
@@ -50,7 +56,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({compact = fal
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-                  Install KAMA Mobile AI
+                  Install Kitta Mobile AI
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Native fullscreen experience on Android and iOS
@@ -75,7 +81,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({compact = fal
                 <ol className="mt-2 space-y-1.5 text-xs leading-relaxed list-decimal list-inside text-slate-600 dark:text-slate-400">
                   <li>Open this app in Safari and tap the Share icon in the toolbar.</li>
                   <li>Scroll down and choose Add to Home Screen.</li>
-                  <li>Tap Add to launch KAMA fullscreen with offline caching.</li>
+                  <li>Tap Add to launch Kitta fullscreen with offline caching.</li>
                 </ol>
               </div>
 
@@ -87,7 +93,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({compact = fal
                 <ol className="mt-2 space-y-1.5 text-xs leading-relaxed list-decimal list-inside text-slate-600 dark:text-slate-400">
                   <li>Tap the browser menu (three dots) in the top right.</li>
                   <li>Choose Install app or Add to Home screen.</li>
-                  <li>For a standalone APK package, see MOBILE_BUILD.md in the project root.</li>
+                  <li>Or download kitta-mobile-ai.apk directly from Setup.</li>
                 </ol>
               </div>
             </div>

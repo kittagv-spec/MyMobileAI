@@ -12,6 +12,7 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react';
+import {usePWAInstall} from '../hooks/usePWAInstall';
 import type {GenerationSettings, RuntimeDiagnostics, WebSearchSettings} from '../types';
 import {PWAInstallButton} from './PWAInstallButton';
 
@@ -52,6 +53,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   activeModelId,
   appIconUrl,
 }) => {
+  const {isNativeApp, isInstalled} = usePWAInstall();
   const [promptDraft, setPromptDraft] = useState(systemPrompt);
   const [memoryDraft, setMemoryDraft] = useState(memoryNotes);
   const [genDraft, setGenDraft] = useState<GenerationSettings>(genSettings);
@@ -61,7 +63,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const [sanityResult, setSanityResult] = useState<{passed: boolean; details: string[]} | null>(null);
   const [cacheNotice, setCacheNotice] = useState('');
   const [offlineVerified, setOfflineVerified] = useState(
-    () => localStorage.getItem('kama_offline_verified') === '1',
+    () => localStorage.getItem('kitta_offline_verified') === '1',
   );
   const [iconError, setIconError] = useState(false);
 
@@ -93,7 +95,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const handleMarkOffline = () => {
     const next = !offlineVerified;
     setOfflineVerified(next);
-    localStorage.setItem('kama_offline_verified', next ? '1' : '0');
+    localStorage.setItem('kitta_offline_verified', next ? '1' : '0');
   };
 
   return (
@@ -105,7 +107,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
             {!iconError ? (
               <img
                 src={appIconUrl}
-                alt="KAMA Mobile AI app icon"
+                alt="Kitta Mobile AI app icon"
                 referrerPolicy="no-referrer"
                 onError={() => setIconError(true)}
                 className="w-12 h-12 rounded-2xl object-cover shadow-sm border border-slate-200 dark:border-slate-800 shrink-0"
@@ -488,24 +490,36 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   Android APK &amp; iOS Installation
                 </h2>
               </div>
-              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Download the ready-to-install signed Android APK directly from the project root, or
-                install as a fullscreen offline PWA on Android and iOS Safari. Zero secrets are
-                bundled in the APK or repository.
-              </p>
-              <div className="flex flex-col sm:flex-row gap-2.5">
-                <a
-                  href="/kama-mobile-ai.apk"
-                  download="kama-mobile-ai.apk"
-                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-sm font-medium hover:opacity-90 transition-opacity whitespace-nowrap"
-                >
-                  <Smartphone className="w-4 h-4 shrink-0" />
-                  <span>Download Android APK</span>
-                </a>
-                <div className="flex-1">
-                  <PWAInstallButton />
-                </div>
-              </div>
+              {isNativeApp ? (
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  You are running inside the installed <strong>Kitta Mobile AI</strong> Android app.
+                  Native folder selection (<code className="font-mono">ACTION_OPEN_DOCUMENT_TREE</code>)
+                  and offline IndexedDB storage are active.
+                </p>
+              ) : (
+                <>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                    Download the ready-to-install signed Android APK directly from the project root,
+                    or install as a fullscreen offline PWA on Android and iOS Safari. Zero secrets
+                    are bundled in the APK or repository.
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <a
+                      href="/kitta-mobile-ai.apk"
+                      download="kitta-mobile-ai.apk"
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-sm font-medium hover:opacity-90 transition-opacity whitespace-nowrap"
+                    >
+                      <Smartphone className="w-4 h-4 shrink-0" />
+                      <span>Download Android APK</span>
+                    </a>
+                    {!isInstalled && (
+                      <div className="flex-1">
+                        <PWAInstallButton />
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </section>
           </div>
         </div>

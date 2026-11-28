@@ -1,5 +1,5 @@
 /**
- * KAMA Mobile AI — Root Verification & Regression Test Suite
+ * Kitta Mobile AI — Root Verification & Regression Test Suite
  * Run via: npm test (or npx tsx test.ts)
  */
 import assert from 'node:assert/strict';
@@ -257,10 +257,10 @@ test('API: validates /api/health and /api/web-search error & Indic routing when 
   }
 });
 
-// 8. Root Android APK Verification Test
-test('Android APK: ready-to-use signed kama-mobile-ai.apk exists at project root with valid structure', async () => {
-  const apkPath = path.resolve('kama-mobile-ai.apk');
-  assert.ok(fs.existsSync(apkPath), 'kama-mobile-ai.apk must exist at the project root');
+// 8. Root Android APK & Rebranding Regression Tests
+test('Android APK: ready-to-use signed kitta-mobile-ai.apk exists at project root with valid structure', async () => {
+  const apkPath = path.resolve('kitta-mobile-ai.apk');
+  assert.ok(fs.existsSync(apkPath), 'kitta-mobile-ai.apk must exist at the project root');
   const buf = fs.readFileSync(apkPath);
   assert.ok(buf.length > 100_000, `APK size unexpectedly small (${buf.length} bytes)`);
 
@@ -287,11 +287,75 @@ test('Android APK: ready-to-use signed kama-mobile-ai.apk exists at project root
   }
 });
 
+test('Branding & Mobile UX: uses Kitta everywhere, removes redundant mobile top bar, and enforces folder-only picker', () => {
+  const filesToCheckClean = [
+    'index.html',
+    'metadata.json',
+    'package.json',
+    'server.ts',
+    'capacitor.config.ts',
+    'README.md',
+    'MOBILE_BUILD.md',
+    'SECURITY.md',
+    'src/App.tsx',
+    'src/lib/storage.ts',
+    'src/lib/webllm.ts',
+    'src/hooks/usePWAInstall.ts',
+    'src/components/PWAInstallButton.tsx',
+    'src/components/FilesView.tsx',
+    'src/components/ModelsView.tsx',
+    'src/components/KnowledgeView.tsx',
+    'src/components/SetupView.tsx',
+    'android-src/AndroidManifest.xml',
+    'android-src/src/ai/kitta/mobile/MainActivity.java',
+  ];
+
+  for (const rel of filesToCheckClean) {
+    const content = fs.readFileSync(path.resolve(rel), 'utf8');
+    assert.equal(
+      /\bkama\b/i.test(content),
+      false,
+      `Found stale KAMA reference in ${rel}`,
+    );
+  }
+
+  const appTsx = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+  assert.equal(
+    appTsx.includes('<PWAInstallButton compact'),
+    false,
+    'Mobile top bar with compact install button must be removed from App.tsx',
+  );
+  assert.ok(
+    appTsx.includes('__kittaOnFolderPicked'),
+    'App.tsx must handle native Android folder-only callbacks',
+  );
+
+  const knowledgeView = fs.readFileSync(path.resolve('src/components/KnowledgeView.tsx'), 'utf8');
+  assert.equal(
+    knowledgeView.includes('webkitdirectory'),
+    false,
+    'KnowledgeView must use onAddFolder rather than webkitdirectory input fallback',
+  );
+
+  const mainActivity = fs.readFileSync(
+    path.resolve('android-src/src/ai/kitta/mobile/MainActivity.java'),
+    'utf8',
+  );
+  assert.ok(
+    mainActivity.includes('ACTION_OPEN_DOCUMENT_TREE'),
+    'MainActivity.java must use ACTION_OPEN_DOCUMENT_TREE for folder-only picking',
+  );
+  assert.ok(
+    mainActivity.includes('kitta.local'),
+    'MainActivity.java must host bundle on https://kitta.local/',
+  );
+});
+
 async function main() {
   let passed = 0;
   let failed = 0;
 
-  console.log('Running KAMA Mobile AI verification suite...\n');
+  console.log('Running Kitta Mobile AI verification suite...\n');
   for (const tc of tests) {
     try {
       await tc.run();
