@@ -1,7 +1,8 @@
 {
-  "name": "react-example",
+  "name": "kama-mobile-ai",
   "private": true,
-  "version": "0.0.0",
+  "version": "5.0.0",
+  "description": "Local-first cross-platform Android & iOS AI agent with on-device WebGPU inference, Kannada & Devanagari LiteParse RAG, and Deep Quality synthesis.",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",

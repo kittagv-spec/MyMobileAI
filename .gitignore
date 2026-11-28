@@ -10,6 +10,7 @@ coverage/
 tavily.env
 *.keystore
 *.jks
+*.idsig
 *.p12
 *.mobileprovision
 google-services.json

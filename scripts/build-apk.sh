@@ -103,6 +103,7 @@ if [ ! -f "$KEYSTORE" ]; then
 fi
 
 "$BUILD_TOOLS/apksigner" sign \
+  --v4-signing-enabled false \
   --ks "$KEYSTORE" \
   --ks-pass pass:kamamobileai \
   --key-pass pass:kamamobileai \
