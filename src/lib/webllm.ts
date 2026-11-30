@@ -3,9 +3,14 @@ import type {
   LocalModelPackage,
   ModelCatalogItem,
   RuntimeDiagnostics,
-  WorkspaceModelsDiscovery,
+  WorkspaceFile,
 } from '../types';
-import {isCorruptedLlmOutput, type LlmMessage} from './tools';
+import {
+  getKittaAndroidBridge,
+  isNativeInferenceAvailable,
+  isRunningInsideNativeApp,
+} from './nativeBridge';
+import type {LlmMessage} from './tools';
 
 export const WEBLLM_VERSION = '0.2.86';
 export const WEBLLM_LOCAL_FILENAME = `web-llm-${WEBLLM_VERSION}.js`;
@@ -49,63 +54,69 @@ interface WebLLMModule {
   };
 }
 
+interface NativeEngine {
+  kind: 'native';
+  modelId: string;
+}
+
+type ActiveEngine = WebLLMEngine | NativeEngine;
+
+interface NativeRequest {
+  text: string;
+  onDelta: (fullText: string) => void;
+  resolve: (text: string) => void;
+  reject: (err: unknown) => void;
+  signal: AbortSignal;
+}
+
 let cachedModule: WebLLMModule | null = null;
 let moduleSource = 'not loaded';
-let activeEngine: WebLLMEngine | null = null;
+let activeEngine: ActiveEngine | null = null;
 let activeModelId: string | null = null;
+const nativeRequests = new Map<string, NativeRequest>();
+let modelLoadingPromise: Promise<void> | null = null;
+let modelUnloadPromise: Promise<void> | null = null;
+// Monotonic load sequence: every public load/unload bumps it. An in-flight
+// loadModelById that finds its sequence stale disposes its engine and exits
+// without touching active state — rapid model switching can never race.
+let loadGeneration = 0;
 
-const CURATED_FP32_MODELS: ModelCatalogItem[] = [
-  {
-    id: 'Qwen2.5-1.5B-Instruct-q4f32_1-MLC',
-    name: 'Qwen 2.5 1.5B Instruct (FP32 Safe)',
-    vramMB: 1880,
-    family: 'Qwen 2.5',
-    tier: 'balanced',
-    description: 'Android WebGPU FP32-safe build for coherent English, Kannada, and Devanagari output.',
-  },
-  {
-    id: 'Llama-3.2-1B-Instruct-q4f32_1-MLC',
-    name: 'Llama 3.2 1B Instruct (FP32 Safe)',
-    vramMB: 1129,
-    family: 'Llama 3.2',
-    tier: 'ultra-fast',
-    description: 'Compact FP32 mobile build tuned to avoid Adreno/Mali FP16 shader corruption.',
-  },
-  {
-    id: 'gemma-2-2b-it-q4f32_1-MLC',
-    name: 'Gemma 2 2B Instruct (FP32 Safe)',
-    vramMB: 2150,
-    family: 'Gemma 2',
-    tier: 'capable',
-    description: 'FP32 Indic-capable tokenizer for crisp Kannada (ಕನ್ನಡ) and Devanagari (देवनागरी).',
-  },
-  {
-    id: 'Qwen2.5-3B-Instruct-q4f32_1-MLC',
-    name: 'Qwen 2.5 3B Instruct (FP32 Safe)',
-    vramMB: 2820,
-    family: 'Qwen 2.5',
-    tier: 'capable',
-    description: 'High-reasoning FP32 build for flagship mobile devices and desktops.',
-  },
-  {
-    id: 'Llama-3.2-3B-Instruct-q4f32_1-MLC',
-    name: 'Llama 3.2 3B Instruct (FP32 Safe)',
-    vramMB: 2560,
-    family: 'Llama 3.2',
-    tier: 'capable',
-    description: 'FP32 instruction-following build for structured synthesis.',
-  },
-  {
-    id: 'Qwen2.5-0.5B-Instruct-q4f32_1-MLC',
-    name: 'Qwen 2.5 0.5B Instruct (FP32 Safe)',
-    vramMB: 1060,
-    family: 'Qwen 2.5',
-    tier: 'ultra-fast',
-    description: 'Lightest FP32 build for constrained mobile RAM.',
-  },
-];
+function isNativeEngine(engine: ActiveEngine | null): engine is NativeEngine {
+  return Boolean(engine && 'kind' in engine && engine.kind === 'native');
+}
 
-const CURATED_FP16_MODELS: ModelCatalogItem[] = [
+// The Android host streams native tokens back through these globals. They are
+// installed lazily so desktop/iOS builds never pay for native plumbing.
+function ensureNativeCallbacks(): void {
+  if (typeof window === 'undefined') return;
+  const win = window as unknown as {
+    __kittaOnNativeToken?: (requestId: string, token: string) => void;
+    __kittaOnNativeDone?: (requestId: string) => void;
+    __kittaOnNativeError?: (requestId: string, message: string) => void;
+  };
+  if (win.__kittaOnNativeToken) return;
+
+  win.__kittaOnNativeToken = (requestId, token) => {
+    const req = nativeRequests.get(requestId);
+    if (!req || req.signal.aborted) return;
+    req.text += token;
+    req.onDelta(req.text);
+  };
+  win.__kittaOnNativeDone = (requestId) => {
+    const req = nativeRequests.get(requestId);
+    if (!req) return;
+    nativeRequests.delete(requestId);
+    req.resolve(req.text);
+  };
+  win.__kittaOnNativeError = (requestId, message) => {
+    const req = nativeRequests.get(requestId);
+    if (!req) return;
+    nativeRequests.delete(requestId);
+    req.reject(new Error(message || 'Native inference failed.'));
+  };
+}
+
+export const CURATED_MODELS: ModelCatalogItem[] = [
   {
     id: 'Qwen2.5-3B-Instruct-q4f16_1-MLC',
     name: 'Qwen 2.5 3B Instruct',
@@ -155,8 +166,6 @@ const CURATED_FP16_MODELS: ModelCatalogItem[] = [
     description: 'Lightest model for constrained memory and quick offline responses.',
   },
 ];
-
-export const CURATED_MODELS: ModelCatalogItem[] = CURATED_FP32_MODELS;
 
 export function detectPlatform(): 'iOS' | 'Android' | 'Desktop' {
   const ua = navigator.userAgent || '';
@@ -211,22 +220,14 @@ export async function loadWebLLMRuntime(
   }
 }
 
-export function getCuratedModels(): ModelCatalogItem[] {
-  if (typeof navigator !== 'undefined' && detectPlatform() === 'Android') {
-    return CURATED_FP32_MODELS;
-  }
-  return [...CURATED_FP16_MODELS, ...CURATED_FP32_MODELS];
-}
-
 export function getFullModelCatalog(): ModelCatalogItem[] {
-  const baseCurated = getCuratedModels();
   const list = cachedModule?.prebuiltAppConfig?.model_list;
   if (!Array.isArray(list) || list.length === 0) {
-    return baseCurated;
+    return CURATED_MODELS;
   }
 
-  const curatedMap = new Map(baseCurated.map((m) => [m.id, m]));
-  const combined: ModelCatalogItem[] = [...baseCurated];
+  const curatedMap = new Map(CURATED_MODELS.map((m) => [m.id, m]));
+  const combined: ModelCatalogItem[] = [...CURATED_MODELS];
 
   for (const raw of list) {
     const id = raw.model_id;
@@ -246,208 +247,33 @@ export function getFullModelCatalog(): ModelCatalogItem[] {
   return combined;
 }
 
-let activeLoadSeq = 0;
-
-export type WebGpuReadinessStatus =
-  | 'ready'
-  | 'webgpu-unavailable'
-  | 'adapter-unavailable'
-  | 'adapter-error';
-
-export interface WebGpuReadinessResult {
-  status: WebGpuReadinessStatus;
-  adapterName?: string;
-  message: string;
-}
-
-export type ModelLoadStage =
-  | 'webgpu-check'
-  | 'adapter-request'
-  | 'runtime-load'
-  | 'model-download'
-  | 'engine-init'
-  | 'coherence-check';
-
-interface WebGpuDeviceLike {
-  lost?: Promise<{reason?: string; message?: string}>;
-}
-
-interface WebGpuAdapterLike {
-  info?: {vendor?: string; architecture?: string; description?: string};
-  requestDevice?: () => Promise<WebGpuDeviceLike>;
-}
-
-interface NavigatorGpuLike {
-  gpu?: {
-    requestAdapter?: () => Promise<WebGpuAdapterLike | null>;
-  };
-}
-
-type DeviceLostListener = (reason: string) => void;
-const deviceLostListeners = new Set<DeviceLostListener>();
-
-export function subscribeWebGpuDeviceLost(listener: DeviceLostListener): () => void {
-  deviceLostListeners.add(listener);
-  return () => {
-    deviceLostListeners.delete(listener);
-  };
-}
-
-export async function handleWebGpuDeviceLost(reason: string): Promise<void> {
-  await unloadModel();
-  for (const listener of deviceLostListeners) {
-    try {
-      listener(reason);
-    } catch {
-      // Ignore subscriber errors
-    }
-  }
-}
-
-export function attachWebGpuDeviceLostWatcher(device: WebGpuDeviceLike | null | undefined): void {
-  if (!device?.lost || typeof device.lost.then !== 'function') return;
-  void device.lost.then((info) => {
-    if (info?.reason === 'destroyed') return;
-    const msg = info?.message || info?.reason || 'WebGPU device was lost.';
-    void handleWebGpuDeviceLost(msg);
-  });
-}
-
-export async function checkWebGpuReadiness(
-  navOverride?: NavigatorGpuLike | null,
-): Promise<WebGpuReadinessResult> {
-  const nav =
-    navOverride !== undefined
-      ? navOverride
-      : typeof navigator !== 'undefined'
-        ? (navigator as unknown as NavigatorGpuLike)
-        : null;
-
-  if (!nav || !('gpu' in nav) || !nav.gpu || typeof nav.gpu.requestAdapter !== 'function') {
-    return {
-      status: 'webgpu-unavailable',
-      message:
-        '[WebGPU Unavailable] WebGPU API is not enabled in this browser. Enable WebGPU in Chrome/Safari or use a WebGPU-capable device.',
-    };
-  }
-
-  try {
-    const adapter = await nav.gpu.requestAdapter();
-    if (!adapter) {
-      return {
-        status: 'adapter-unavailable',
-        message:
-          '[GPU Adapter Unavailable] WebGPU is present, but no compatible GPU adapter could be acquired (the GPU may be blocklisted, busy, or lack WebGPU driver support).',
-      };
-    }
-    const parts = [
-      adapter.info?.vendor,
-      adapter.info?.architecture,
-      adapter.info?.description,
-    ].filter(Boolean);
-    return {
-      status: 'ready',
-      adapterName: parts.length > 0 ? parts.join(' · ') : 'WebGPU Adapter Ready',
-      message: 'WebGPU adapter ready.',
-    };
-  } catch (err) {
-    return {
-      status: 'adapter-error',
-      message: `[GPU Adapter Error] Failed to request WebGPU adapter: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-}
-
-export function classifyModelLoadError(
-  err: unknown,
-  stage: ModelLoadStage,
-  modelId: string,
-): Error {
-  const raw = err instanceof Error ? err.message : String(err || 'Unknown model load error');
-  if (/^\[(WebGPU|GPU Adapter|Model Download|Model Cache|Engine Init|Coherence Check|Runtime)/i.test(raw)) {
-    return err instanceof Error ? err : new Error(raw);
-  }
-  const lower = raw.toLowerCase();
-
-  if (
-    lower.includes('quota') ||
-    lower.includes('cache') ||
-    lower.includes('storage') ||
-    lower.includes('indexeddb') ||
-    lower.includes('idb') ||
-    lower.includes('opfs')
-  ) {
-    return new Error(
-      `[Model Cache/Storage] Could not cache ${modelId} (${raw}). Free device storage or clear cached models in Setup and retry.`,
-    );
-  }
-
-  if (
-    stage === 'model-download' ||
-    lower.includes('failed to fetch') ||
-    lower.includes('networkerror') ||
-    lower.includes('network') ||
-    lower.includes('err_internet') ||
-    lower.includes('http 4') ||
-    lower.includes('http 5') ||
-    lower.includes('404') ||
-    lower.includes('cors') ||
-    lower.includes('download')
-  ) {
-    return new Error(
-      `[Model Download] Failed to download ${modelId} (${raw}). Check your internet connection and retry.`,
-    );
-  }
-
-  if (
-    lower.includes('adapter') ||
-    lower.includes('webgpu') ||
-    lower.includes('device lost') ||
-    lower.includes('out of memory') ||
-    lower.includes('oom') ||
-    lower.includes('shader') ||
-    lower.includes('buffer') ||
-    lower.includes('vulkan')
-  ) {
-    return new Error(
-      `[WebGPU Init] GPU initialization or memory allocation failed for ${modelId} (${raw}). Try a smaller *-q4f32_1-MLC model.`,
-    );
-  }
-
-  const stageLabel =
-    stage === 'runtime-load'
-      ? 'Runtime Load'
-      : stage === 'coherence-check'
-        ? 'Coherence Check'
-        : 'Engine Init';
-  return new Error(`[${stageLabel}] Failed to initialize ${modelId}: ${raw}`);
-}
-
-export function setWebLLMModuleForTest(mod: WebLLMModule | null, source = 'test-mock'): void {
-  cachedModule = mod;
-  moduleSource = mod ? source : 'not loaded';
-}
-
-export async function resetWebLLMStateForTest(): Promise<void> {
-  await unloadModel();
-  cachedModule = null;
-  moduleSource = 'not loaded';
-}
-
-export function getActiveEngine(): WebLLMEngine | null {
+export function getActiveEngine(): ActiveEngine | null {
   return activeEngine;
+}
+
+export function isUsingNativeInference(): boolean {
+  return isNativeEngine(activeEngine);
 }
 
 export function getActiveModelId(): string | null {
   return activeModelId;
 }
 
-export async function unloadModel(): Promise<void> {
-  activeLoadSeq++;
+async function unloadEngine(): Promise<void> {
+  if (!activeEngine) return;
   const eng = activeEngine;
   activeEngine = null;
   activeModelId = null;
-  if (!eng) return;
+
+  if (isNativeEngine(eng)) {
+    try {
+      getKittaAndroidBridge()?.unloadNativeModel?.();
+    } catch {
+      // Ignore native unload errors
+    }
+    return;
+  }
+
   try {
     await eng.unload?.();
   } catch {
@@ -455,7 +281,21 @@ export async function unloadModel(): Promise<void> {
   }
 }
 
+export async function unloadModel(): Promise<void> {
+  // Invalidate any in-flight loadModelById before tearing down the engine.
+  loadGeneration++;
+  await unloadEngine();
+}
+
 export function interruptModelGeneration(): void {
+  if (isNativeEngine(activeEngine)) {
+    try {
+      getKittaAndroidBridge()?.interruptNativeGeneration?.();
+    } catch {
+      // Ignore interrupt errors
+    }
+    return;
+  }
   try {
     activeEngine?.interruptGenerate?.();
   } catch {
@@ -463,32 +303,35 @@ export function interruptModelGeneration(): void {
   }
 }
 
-async function verifyEngineCoherence(engine: WebLLMEngine): Promise<{ok: boolean; sample: string}> {
-  try {
-    const res = (await engine.chat.completions.create({
-      messages: [{role: 'user', content: 'What is 2 + 2? Reply with the number 4.'}],
-      temperature: 0,
-      top_p: 1,
-      max_tokens: 24,
-      stream: false,
-    })) as {choices?: Array<{message?: {content?: string}}>};
-    const out = String(res?.choices?.[0]?.message?.content || '').trim();
-    if (!out || isCorruptedLlmOutput(out)) {
-      return {ok: false, sample: out};
-    }
-    const coherent = /\b4\b|\bfour\b/i.test(out) || /[a-zA-Z]{2,}/.test(out);
-    return {ok: coherent, sample: out};
-  } catch {
-    return {ok: false, sample: ''};
-  }
-}
+async function tryLoadNativeModel(
+  modelId: string,
+  contextLimit: number,
+  onProgress: (progress: number, text: string) => void,
+  isStale?: () => boolean,
+): Promise<boolean> {
+  const bridge = getKittaAndroidBridge();
+  if (!bridge?.loadNativeModel || !isNativeInferenceAvailable()) return false;
 
-async function safeUnloadEngine(engine: WebLLMEngine | null): Promise<void> {
-  if (!engine) return;
+  onProgress(0.05, `Initializing ${modelId} on native Android inference…`);
   try {
-    await engine.unload?.();
+    await unloadEngine();
+    if (isStale?.()) return false;
+    const loaded = bridge.loadNativeModel(modelId, contextLimit);
+    if (!loaded) return false;
+    if (isStale?.()) {
+      try {
+        bridge.unloadNativeModel?.();
+      } catch {
+        // Ignore
+      }
+      return false;
+    }
+    activeEngine = {kind: 'native', modelId};
+    activeModelId = modelId;
+    onProgress(1, 'Local model ready on native Android inference.');
+    return true;
   } catch {
-    // Ignore cleanup errors on already-failed engine
+    return false;
   }
 }
 
@@ -497,122 +340,149 @@ export async function loadModelById(
   contextLimit: number,
   onProgress: (progress: number, text: string) => void,
   workspaceRoot?: FileSystemDirectoryHandle | null,
-  navOverride?: NavigatorGpuLike | null,
-): Promise<string> {
-  let stage: ModelLoadStage = 'webgpu-check';
-  onProgress(0.01, 'Checking WebGPU & GPU adapter…');
+): Promise<void> {
+  const gen = ++loadGeneration;
+  const isStale = () => gen !== loadGeneration;
+  const hasWebGpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
 
-  const readiness = await checkWebGpuReadiness(navOverride);
-  if (readiness.status !== 'ready') {
-    throw new Error(readiness.message);
-  }
-
-  stage = 'runtime-load';
-  const {module} = await loadWebLLMRuntime(workspaceRoot);
-  if (!module) {
+  // 1. Native Android inference is the fallback when WebGPU is unavailable.
+  if (!hasWebGpu) {
+    if (await tryLoadNativeModel(modelId, contextLimit, onProgress, isStale)) return;
+    if (isStale()) return;
     throw new Error(
-      `[Runtime Load] WebLLM runtime unavailable. Connect to the Internet once or place ${WEBLLM_LOCAL_FILENAME} inside workspace libs/.`,
+      '[init:webgpu-unavailable] WebGPU is not available in this WebView and no native Android inference engine is bundled. ' +
+        'Enable WebGPU or install a build that includes the native inference backend.',
     );
   }
 
-  // Always unload any previous model cleanly and stamp a fresh load generation token
-  await unloadModel();
-  const loadSeq = ++activeLoadSeq;
+  // 2. Prefer WebLLM on WebGPU.
+  onProgress(0.01, 'Loading WebLLM runtime…');
+  const {module, source} = await loadWebLLMRuntime(workspaceRoot);
+  if (isStale()) return; // superseded while the runtime was loading
+  if (!module) {
+    if (await tryLoadNativeModel(modelId, contextLimit, onProgress, isStale)) return;
+    if (isStale()) return;
+    throw new Error(
+      `[init:runtime-unavailable] WebLLM runtime could not be loaded (${source}). ` +
+        `Connect to the Internet once or place ${WEBLLM_LOCAL_FILENAME} inside workspace libs/.`,
+    );
+  }
 
-  const safeCtx =
-    typeof navigator !== 'undefined' && detectPlatform() === 'Android'
-      ? Math.min(contextLimit || 2048, 2048)
-      : contextLimit;
-  const chatOpts = safeCtx >= 512 ? {context_window_size: safeCtx} : undefined;
+  await unloadEngine();
+  if (isStale()) return;
+  onProgress(0.02, `Initializing ${modelId}…`);
 
-  let engine: WebLLMEngine | null = null;
-  let resolvedId = modelId;
-
-  const initOne = async (targetId: string, labelPrefix: string) => {
-    stage = 'engine-init';
-    onProgress(0.03, `${labelPrefix}${targetId}…`);
-    return module.CreateMLCEngine(
-      targetId,
+  const chatOpts = contextLimit >= 512 ? {context_window_size: contextLimit} : undefined;
+  try {
+    const engine = await module.CreateMLCEngine(
+      modelId,
       {
         initProgressCallback: (report) => {
-          if (loadSeq !== activeLoadSeq) return;
+          if (isStale()) return;
           const pct = typeof report?.progress === 'number' ? report.progress : 0;
           const text = String(report?.text || 'Loading model shards…');
-          if (/fetch|download|shard|param|weight/i.test(text)) {
-            stage = 'model-download';
-          } else if (/compil|shader|gpu|finish|init/i.test(text)) {
-            stage = 'engine-init';
-          }
           onProgress(pct, text);
         },
       },
       chatOpts,
     );
-  };
 
-  try {
-    engine = await initOne(resolvedId, 'Initializing ');
-
-    if (loadSeq !== activeLoadSeq) {
-      await safeUnloadEngine(engine);
-      engine = null;
-      throw new Error(`[Engine Init] Load of ${resolvedId} was superseded by a newer model action.`);
-    }
-
-    stage = 'coherence-check';
-    onProgress(0.96, 'Verifying WebGPU shader coherence…');
-    let check = await verifyEngineCoherence(engine);
-
-    if (!check.ok && /-q4f16_1-MLC$/i.test(resolvedId)) {
-      const fp32Id = resolvedId.replace(/-q4f16_1-MLC$/i, '-q4f32_1-MLC');
-      const prebuiltIds = new Set(
-        (cachedModule?.prebuiltAppConfig?.model_list || []).map((m) => m.model_id).filter(Boolean),
-      );
-      await safeUnloadEngine(engine);
-      engine = null;
-      if (prebuiltIds.size === 0 || prebuiltIds.has(fp32Id)) {
-        resolvedId = fp32Id;
-        engine = await initOne(
-          resolvedId,
-          'FP16 shaders unstable on this GPU — switching to FP32 safe ',
-        );
-        if (loadSeq !== activeLoadSeq) {
-          await safeUnloadEngine(engine);
-          engine = null;
-          throw new Error(`[Engine Init] Load of ${resolvedId} was superseded by a newer model action.`);
-        }
-        stage = 'coherence-check';
-        onProgress(0.97, 'Verifying FP32 model coherence…');
-        check = await verifyEngineCoherence(engine);
+    if (isStale()) {
+      // A newer load/unload superseded this one — dispose quietly.
+      try {
+        await engine.unload?.();
+      } catch {
+        // Ignore
       }
-    }
-
-    if (!check.ok) {
-      await safeUnloadEngine(engine);
-      engine = null;
-      throw new Error(
-        `[Coherence Check] This device's WebGPU driver produced corrupted output for ${resolvedId}. Try a smaller *-q4f32_1-MLC model or use Web Search mode.`,
-      );
-    }
-
-    if (loadSeq !== activeLoadSeq) {
-      await safeUnloadEngine(engine);
-      engine = null;
-      throw new Error(`[Engine Init] Load of ${resolvedId} was cancelled before activation.`);
+      return;
     }
 
     activeEngine = engine;
-    activeModelId = resolvedId;
-    onProgress(1, 'Local model ready on WebGPU (verified).');
-    return resolvedId;
+    activeModelId = modelId;
+    onProgress(1, 'Local model ready on WebGPU.');
   } catch (err) {
-    await safeUnloadEngine(engine);
-    if (loadSeq === activeLoadSeq) {
-      activeEngine = null;
-      activeModelId = null;
-    }
-    throw classifyModelLoadError(err, stage, resolvedId);
+    if (isStale()) return;
+    // A broken/unsupported WebGPU adapter should not strand the user: try native.
+    await unloadEngine();
+    if (await tryLoadNativeModel(modelId, contextLimit, onProgress, isStale)) return;
+    if (isStale()) return;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`[init:model-load] Failed to initialize ${modelId}: ${detail}`);
   }
+}
+
+async function streamNativeCompletion(
+  engine: NativeEngine,
+  params: {
+    messages: LlmMessage[];
+    genSettings: GenerationSettings;
+    signal: AbortSignal;
+    onDelta: (fullText: string) => void;
+  },
+): Promise<string> {
+  const bridge = getKittaAndroidBridge();
+  if (!bridge?.generateNative) {
+    throw new Error('Native Android inference bridge is not available.');
+  }
+  ensureNativeCallbacks();
+
+  const requestId = `native-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const payload = JSON.stringify({
+    requestId,
+    modelId: engine.modelId,
+    messages: params.messages,
+    temperature: params.genSettings.temperature,
+    topP: params.genSettings.topP,
+    maxTokens: params.genSettings.maxTokens,
+    repetitionPenalty: params.genSettings.repetitionPenalty,
+  });
+
+  return new Promise<string>((resolve, reject) => {
+    const abortError = new DOMException('Generation cancelled.', 'AbortError');
+    let settled = false;
+
+    const cleanup = () => {
+      params.signal.removeEventListener('abort', onAbort);
+      nativeRequests.delete(requestId);
+    };
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn();
+    };
+    const onAbort = () => {
+      try {
+        bridge.interruptNativeGeneration?.();
+      } catch {
+        // Ignore interrupt errors
+      }
+      settle(() => reject(abortError));
+    };
+
+    if (params.signal.aborted) {
+      settle(() => reject(abortError));
+      return;
+    }
+
+    nativeRequests.set(requestId, {
+      text: '',
+      onDelta: params.onDelta,
+      resolve: (text) => settle(() => resolve(text)),
+      reject: (err) => settle(() => reject(err)),
+      signal: params.signal,
+    });
+    params.signal.addEventListener('abort', onAbort, {once: true});
+
+    try {
+      const started = bridge.generateNative?.(payload);
+      if (!started) {
+        settle(() => reject(new Error('Native inference bridge refused the request.')));
+      }
+    } catch (err) {
+      settle(() => reject(err));
+    }
+  });
 }
 
 export async function streamLocalCompletion(params: {
@@ -624,6 +494,10 @@ export async function streamLocalCompletion(params: {
   const {messages, genSettings, signal, onDelta} = params;
   if (!activeEngine) {
     throw new Error('No local model loaded.');
+  }
+
+  if (isNativeEngine(activeEngine)) {
+    return streamNativeCompletion(activeEngine, params);
   }
 
   const req: {
@@ -644,31 +518,23 @@ export async function streamLocalCompletion(params: {
     req.repetition_penalty = genSettings.repetitionPenalty;
   }
 
-  let full = '';
-  try {
-    const stream = (await activeEngine.chat.completions.create(req)) as AsyncIterable<{
-      choices?: Array<{delta?: {content?: string}}>;
-    }>;
+  const stream = (await activeEngine.chat.completions.create(req)) as AsyncIterable<{
+    choices?: Array<{delta?: {content?: string}}>;
+  }>;
 
-    for await (const chunk of stream) {
-      if (signal.aborted) {
-        interruptModelGeneration();
-        break;
-      }
-      const delta = chunk?.choices?.[0]?.delta?.content || '';
-      if (delta) {
-        full += delta;
-        onDelta(full);
-      }
+  let full = '';
+  for await (const chunk of stream) {
+    if (signal.aborted) {
+      interruptModelGeneration();
+      break;
     }
-    return full;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err || '');
-    if (/device\s*lost|gpu\s*device|vulkan\s*lost|context\s*lost/i.test(msg)) {
-      await handleWebGpuDeviceLost(msg);
+    const delta = chunk?.choices?.[0]?.delta?.content || '';
+    if (delta) {
+      full += delta;
+      onDelta(full);
     }
-    throw err;
   }
+  return full;
 }
 
 export async function runModelSanityTest(): Promise<{
@@ -676,7 +542,10 @@ export async function runModelSanityTest(): Promise<{
   details: string[];
 }> {
   if (!activeEngine || !activeModelId) {
-    return {passed: false, details: ['Load a local WebGPU model first to run the quality sanity test.']};
+    return {
+      passed: false,
+      details: ['Load a local model first (WebGPU or native Android) to run the quality sanity test.'],
+    };
   }
 
   const tests = [
@@ -691,26 +560,46 @@ export async function runModelSanityTest(): Promise<{
       check: (out: string) => out.trim().length >= 25 && /[a-zA-Z]{4,}/.test(out),
     },
     {
-      name: 'Indic script handling (Kannada / Devanagari)',
-      prompt: 'Write a short greeting in Kannada (ಕನ್ನಡ) or Hindi (देवनागरी) using native Unicode script.',
+      name: 'Indic script handling',
+      prompt:
+        'Translate "Hello, how are you?" into Kannada and reply with only the Kannada text.',
       check: (out: string) => /[\u0C80-\u0CFF\u0900-\u097F]/.test(out),
     },
   ];
 
   const details: string[] = [`Model: ${activeModelId}`];
   let allPassed = true;
+  const engine = activeEngine;
 
   for (const test of tests) {
     const start = performance.now();
-    const res = (await activeEngine.chat.completions.create({
-      messages: [{role: 'user', content: test.prompt}],
-      temperature: 0,
-      top_p: 1,
-      max_tokens: 96,
-      stream: false,
-    })) as {choices?: Array<{message?: {content?: string}}>};
+    let output = '';
+    if (isNativeEngine(engine)) {
+      output = (
+        await streamLocalCompletion({
+          messages: [{role: 'user', content: test.prompt}],
+          genSettings: {
+            temperature: 0,
+            topP: 1,
+            maxTokens: 96,
+            repetitionPenalty: 1,
+            contextLimit: 2048,
+          },
+          signal: new AbortController().signal,
+          onDelta: () => {},
+        })
+      ).trim();
+    } else {
+      const res = (await engine.chat.completions.create({
+        messages: [{role: 'user', content: test.prompt}],
+        temperature: 0,
+        top_p: 1,
+        max_tokens: 96,
+        stream: false,
+      })) as {choices?: Array<{message?: {content?: string}}>};
+      output = String(res?.choices?.[0]?.message?.content || '').trim();
+    }
     const elapsed = Math.round(performance.now() - start);
-    const output = String(res?.choices?.[0]?.message?.content || '').trim();
     const ok = test.check(output);
     if (!ok) allPassed = false;
     details.push(`${ok ? 'PASS' : 'FAIL'} · ${test.name} (${elapsed} ms): "${output.slice(0, 140)}"`);
@@ -719,70 +608,13 @@ export async function runModelSanityTest(): Promise<{
   return {passed: allPassed, details};
 }
 
-export async function discoverLocalWorkspaceModels(
+export async function scanLocalWorkspaceModels(
   workspaceRoot: FileSystemDirectoryHandle | null,
-  androidBridge?: {scanWorkspaceModelsJson?: () => string} | null,
-  workspaceConnected = Boolean(workspaceRoot),
-): Promise<WorkspaceModelsDiscovery> {
-  // 1. Android SAF bridge discovery (uses persisted workspace tree URI)
-  if (!workspaceRoot && androidBridge?.scanWorkspaceModelsJson) {
-    try {
-      const raw = androidBridge.scanWorkspaceModelsJson();
-      const parsed = JSON.parse(raw) as {
-        status?: WorkspaceModelsDiscovery['status'];
-        packages?: LocalModelPackage[];
-        message?: string;
-      };
-      const status = parsed.status || (parsed.packages?.length ? 'populated' : 'empty');
-      const packages = Array.isArray(parsed.packages)
-        ? parsed.packages.slice().sort((a, b) => a.folderName.localeCompare(b.folderName))
-        : [];
-      return {
-        status,
-        packages,
-        message: parsed.message,
-      };
-    } catch (err) {
-      return {
-        status: 'error',
-        packages: [],
-        message: `Failed to inspect workspace models/: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  }
-
-  if (!workspaceRoot) {
-    return {
-      status: workspaceConnected ? 'error' : 'disconnected',
-      packages: [],
-      message: workspaceConnected
-        ? 'Connected workspace handle is unavailable for models/ inspection. Reconnect the workspace folder in Files.'
-        : undefined,
-    };
-  }
-
-  let modelsDir: FileSystemDirectoryHandle;
-  try {
-    modelsDir = await workspaceRoot.getDirectoryHandle('models', {create: false});
-  } catch (err) {
-    const name = err instanceof Error ? err.name : '';
-    const msg = err instanceof Error ? err.message : String(err);
-    if (name === 'NotFoundError' || /not\s*found/i.test(msg)) {
-      return {
-        status: 'missing',
-        packages: [],
-        message: 'Connected workspace does not contain a models/ folder yet.',
-      };
-    }
-    return {
-      status: 'error',
-      packages: [],
-      message: `Unable to access workspace models/ folder: ${msg}`,
-    };
-  }
-
+): Promise<LocalModelPackage[]> {
+  if (!workspaceRoot) return [];
   const packages: LocalModelPackage[] = [];
   try {
+    const modelsDir = await workspaceRoot.getDirectoryHandle('models', {create: false});
     const dirIter = (
       modelsDir as unknown as {
         entries: () => AsyncIterable<[string, FileSystemHandle]>;
@@ -790,22 +622,8 @@ export async function discoverLocalWorkspaceModels(
     ).entries();
 
     for await (const [folderName, handle] of dirIter) {
-      if (folderName.startsWith('.')) continue;
-      if (handle.kind === 'file') continue;
+      if (handle.kind !== 'directory') continue;
       const dirHandle = handle as FileSystemDirectoryHandle;
-      let fileCount = 0;
-      try {
-        const subIter = (
-          dirHandle as unknown as {entries?: () => AsyncIterable<[string, FileSystemHandle]>}
-        ).entries?.();
-        if (subIter) {
-          for await (const [childName] of subIter) {
-            if (!childName.startsWith('.')) fileCount++;
-          }
-        }
-      } catch {
-        // File count is optional metadata
-      }
       try {
         const manifestHandle = await dirHandle.getFileHandle('kitta-model.json', {create: false});
         const text = await (await manifestHandle.getFile()).text();
@@ -813,7 +631,6 @@ export async function discoverLocalWorkspaceModels(
         if (!parsed.model_id) {
           packages.push({
             folderName,
-            fileCount,
             error: 'kitta-model.json is missing model_id.',
           });
         } else {
@@ -821,60 +638,107 @@ export async function discoverLocalWorkspaceModels(
             folderName,
             modelId: parsed.model_id,
             source: parsed.source || 'local workspace',
-            fileCount,
           });
         }
       } catch (err) {
-        const errName = err instanceof Error ? err.name : '';
-        const errMsg = err instanceof Error ? err.message : String(err);
-        if (errName === 'NotFoundError' || /not\s*found/i.test(errMsg)) {
-          packages.push({
-            folderName,
-            source: 'local subfolder (no kitta-model.json)',
-            fileCount,
-          });
-        } else {
-          packages.push({
-            folderName,
-            fileCount,
-            error: errMsg || 'Unable to read kitta-model.json',
-          });
-        }
+        packages.push({
+          folderName,
+          error: err instanceof Error ? err.message : 'Unable to read kitta-model.json',
+        });
       }
     }
-  } catch (err) {
-    return {
-      status: 'error',
-      packages: [],
-      message: `Unable to enumerate models/ subfolders: ${err instanceof Error ? err.message : String(err)}`,
-    };
+  } catch {
+    return [];
   }
-
-  packages.sort((a, b) => a.folderName.localeCompare(b.folderName));
-  if (packages.length === 0) {
-    return {
-      status: 'empty',
-      packages: [],
-      message: 'models/ folder exists, but contains no model subfolders yet.',
-    };
-  }
-  return {
-    status: 'populated',
-    packages,
-    message: `Found ${packages.length} subfolder${packages.length === 1 ? '' : 's'} in models/.`,
-  };
+  return packages;
 }
 
-export async function scanLocalWorkspaceModels(
-  workspaceRoot: FileSystemDirectoryHandle | null,
-  androidBridge?: {scanWorkspaceModelsJson?: () => string} | null,
-): Promise<LocalModelPackage[]> {
-  const result = await discoverLocalWorkspaceModels(workspaceRoot, androidBridge, Boolean(workspaceRoot));
-  return result.packages;
+const MODEL_WEIGHT_RE = /\.(bin|onnx|gguf|task|tflite|safetensors|mlpackage|mlmodel)$/i;
+
+/**
+ * Builds LocalModelPackage entries from a flat workspace file list (used for
+ * the Android SAF lazy-scan path, where there is no FileSystemDirectoryHandle
+ * to enumerate). Detects models/<subfolder>/ layouts and validates each
+ * candidate against a supported model layout: a kitta-model.json manifest
+ * with model_id, or recognizable model weight/config files. Arbitrary
+ * directories under models/ are reported as incomplete, never as loadable.
+ */
+export function scanModelPackagesFromFiles(files: WorkspaceFile[]): LocalModelPackage[] {
+  const dirs = new Map<string, {manifest?: string; fileCount: number; hasWeights: boolean}>();
+  for (const f of files) {
+    const m = /^models\/([^/]+)\//.exec(f.path);
+    if (!m) continue;
+    const folder = m[1];
+    const entry = dirs.get(folder) || {fileCount: 0, hasWeights: false};
+    entry.fileCount++;
+    if (MODEL_WEIGHT_RE.test(f.name)) entry.hasWeights = true;
+    if (/^models\/[^/]+\/kitta-model\.json$/i.test(f.path) && f.content) {
+      entry.manifest = f.content;
+    }
+    dirs.set(folder, entry);
+  }
+  const packages: LocalModelPackage[] = [];
+  for (const [folderName, entry] of dirs) {
+    // No manifest and no recognizable model files → incomplete folder, not a model.
+    if (entry.manifest === undefined && !entry.hasWeights) {
+      packages.push({
+        folderName,
+        fileCount: entry.fileCount,
+        error: 'Incomplete model folder — no manifest or model weight files found.',
+      });
+      continue;
+    }
+    if (entry.manifest === undefined) {
+      // Weight files present but lazy manifest not loaded — list as a package
+      // candidate without inventing a model id.
+      packages.push({folderName, fileCount: entry.fileCount});
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(entry.manifest) as {model_id?: string; source?: string};
+      if (!parsed.model_id) {
+        packages.push({folderName, fileCount: entry.fileCount, error: 'kitta-model.json is missing model_id.'});
+      } else {
+        packages.push({
+          folderName,
+          modelId: parsed.model_id,
+          source: parsed.source || 'local workspace',
+          fileCount: entry.fileCount,
+        });
+      }
+    } catch (err) {
+      packages.push({
+        folderName,
+        fileCount: entry.fileCount,
+        error: err instanceof Error ? err.message : 'Unable to read kitta-model.json',
+      });
+    }
+  }
+  return packages.sort((a, b) => a.folderName.localeCompare(b.folderName));
+}
+
+/**
+ * Purge CacheStorage entries belonging to a single model (partial/corrupt
+ * downloads). Matches request URLs containing the model id.
+ */
+export async function clearModelCache(modelId: string): Promise<number> {
+  if (!('caches' in window) || !modelId) return 0;
+  const needle = modelId.toLowerCase();
+  let deleted = 0;
+  for (const name of await caches.keys()) {
+    const cache = await caches.open(name);
+    for (const req of await cache.keys()) {
+      if (req.url.toLowerCase().includes(needle)) {
+        await cache.delete(req);
+        deleted++;
+      }
+    }
+  }
+  return deleted;
 }
 
 export async function clearWebLLMBrowserCache(): Promise<number> {
-  if (typeof caches === 'undefined') return 0;
+  if (!('caches' in window)) return 0;
   const names = await caches.keys();
   let deleted = 0;
   for (const name of names) {
@@ -886,43 +750,42 @@ export async function clearWebLLMBrowserCache(): Promise<number> {
   return deleted;
 }
 
-export async function clearModelCacheById(modelId: string): Promise<number> {
-  if (typeof caches === 'undefined' || !modelId.trim()) return 0;
-  if (activeModelId === modelId) {
-    await unloadModel();
-  }
-  const needle = modelId.toLowerCase();
-  const baseNeedle = needle.replace(/-mlc$/i, '');
-  const names = await caches.keys();
-  let deletedEntries = 0;
-
-  for (const name of names) {
-    if (!/webllm|mlc|tvm|wasm/i.test(name)) continue;
-    const cache = await caches.open(name);
-    const reqs = await cache.keys();
-    for (const req of reqs) {
-      const urlLower = req.url.toLowerCase();
-      if (urlLower.includes(needle) || urlLower.includes(baseNeedle)) {
-        const ok = await cache.delete(req);
-        if (ok) deletedEntries++;
-      }
-    }
-  }
-  return deletedEntries;
-}
-
 export async function collectRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {
   const platform = detectPlatform();
-  const readiness = await checkWebGpuReadiness();
-  const webGpuAvailable = readiness.status === 'ready';
-  const gpuAdapter =
-    readiness.status === 'ready'
-      ? readiness.adapterName || 'WebGPU Adapter Ready'
-      : readiness.status === 'webgpu-unavailable'
-        ? 'WebGPU API unavailable'
-        : readiness.status === 'adapter-unavailable'
-          ? 'No compatible GPU adapter found'
-          : 'WebGPU adapter acquisition failed';
+  const webGpuAvailable = 'gpu' in navigator;
+  let gpuAdapter = webGpuAvailable ? 'Available' : 'Unavailable';
+  let webGpuInitStatus: 'available' | 'not-available' | 'adapter-failure' | 'unavailable' = 'unavailable';
+
+  if (webGpuAvailable) {
+    try {
+      const gpu = (navigator as unknown as {gpu: {requestAdapter: () => Promise<{info?: {vendor?: string; architecture?: string; description?: string}; requestDevice?: () => Promise<{lost: Promise<{reason?: string; message?: string}>}>} | null>}}).gpu;
+      const adapter = await gpu.requestAdapter();
+      if (adapter?.info) {
+        const parts = [adapter.info.vendor, adapter.info.architecture, adapter.info.description].filter(Boolean);
+        gpuAdapter = parts.length ? parts.join(' · ') : 'WebGPU Adapter Ready';
+        webGpuInitStatus = 'available';
+      } else if (!adapter) {
+        gpuAdapter = 'No compatible GPU adapter found';
+        webGpuInitStatus = 'adapter-failure';
+      }
+      // Surface GPU resets (device.lost) as a clear recovery state instead of
+      // letting token generation hang silently.
+      if (adapter?.requestDevice) {
+        try {
+          const device = await adapter.requestDevice();
+          device.lost.then((info) => {
+            console.warn('[webgpu] Device lost:', info.reason, info.message);
+          }).catch(() => {});
+        } catch {
+          // Device request is best-effort diagnostics only.
+        }
+      }
+    } catch {
+      // WebGPU API present but initialization failed (e.g., adapter acquisition error)
+      gpuAdapter = 'WebGPU present (adapter acquisition failed)';
+      webGpuInitStatus = 'adapter-failure';
+    }
+  }
 
   let storageUsedMB: number | null = null;
   let storageQuotaMB: number | null = null;
@@ -937,32 +800,22 @@ export async function collectRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {
   }
 
   let webSearchProvider = 'public-web';
-  let availablePortals: string[] = ['public-web'];
-  const isNativeHost =
-    typeof window !== 'undefined' &&
-    (window.location.hostname === 'kitta.local' ||
-      Boolean(
-        (window as Window & {KittaAndroid?: {isNativeApp?: () => boolean}}).KittaAndroid?.isNativeApp?.(),
-      ));
-  if (!isNativeHost) {
+  if (isRunningInsideNativeApp()) {
+    // The standalone APK has no backend — /api/* returns a JSON 404 by design.
+    // Report the real capability instead of probing a route that cannot exist.
+    webSearchProvider = navigator.onLine ? 'public-web (direct)' : 'offline';
+  } else {
     try {
       const r = await fetch('/api/health');
-      const ct = r.headers.get('content-type') || '';
-      if (r.ok && ct.includes('application/json')) {
-        const data = (await r.json()) as {
-          webSearchProvider?: string;
-          availablePortals?: string[];
-        };
+      if (r.ok) {
+        const data = (await r.json()) as {webSearchProvider?: string};
         if (data.webSearchProvider) webSearchProvider = data.webSearchProvider;
-        if (Array.isArray(data.availablePortals) && data.availablePortals.length > 0) {
-          availablePortals = data.availablePortals;
-        }
+      } else {
+        webSearchProvider = 'unreachable';
       }
     } catch {
-      webSearchProvider = navigator.onLine ? 'public-web' : 'offline';
+      webSearchProvider = 'offline';
     }
-  } else {
-    webSearchProvider = navigator.onLine ? 'public-web (direct)' : 'offline';
   }
 
   const serviceWorkerReady = Boolean('serviceWorker' in navigator && navigator.serviceWorker.controller);
@@ -970,6 +823,8 @@ export async function collectRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {
   return {
     platform,
     webGpuAvailable,
+    webGpuInitStatus,
+    nativeInferenceAvailable: isNativeInferenceAvailable(),
     gpuAdapter,
     secureContext: window.isSecureContext,
     fsAccessSupported: 'showDirectoryPicker' in window,
@@ -978,6 +833,5 @@ export async function collectRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {
     storageUsedMB,
     storageQuotaMB,
     webSearchProvider,
-    availablePortals,
   };
 }

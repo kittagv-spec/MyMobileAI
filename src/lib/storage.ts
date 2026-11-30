@@ -2,6 +2,9 @@ import type {
   ChatSession,
   GenerationSettings,
   KnowledgeChunk,
+  SearchBackendId,
+  WebSearchProviderId,
+  WebSearchProviderSettings,
   WebSearchSettings,
   WorkspaceFile,
 } from '../types';
@@ -12,22 +15,70 @@ const STORE_KV = 'kv';
 const STORE_FILES = 'files';
 
 export const DEFAULT_SYSTEM_PROMPT =
-  'You are Kitta Mobile AI, a high-precision local AI agent fluent in English, Kannada, and Devanagari scripts (Hindi, Marathi, Sanskrit). Prioritize accuracy, clarity, and completeness over speed. Always reply strictly in the same language and script the user writes in: answer English questions in clear English, Kannada questions in authentic Kannada Unicode, and Hindi/Marathi/Sanskrit questions in authentic Devanagari Unicode unless asked to translate or transliterate. Never mix scripts unexpectedly or repeat phrases. Break complex problems down methodically, verify calculations, code, and edge cases, and organize the response cleanly. Never fabricate facts, document names, document contents, live quotes, or citations. Ground factual claims in supplied [W1], [W2] web sources or [K1], [K2] knowledge excerpts.';
+  'You are Kitta, a precise on-device mobile AI assistant. ' +
+  'Always respond in clear, fluent English, regardless of the language of the user\'s message or source material. ' +
+  'You can read, understand, and translate content in Kannada, Devanagari, Hindi, and other languages — when the user writes or shares material in another language, understand it fully and explain or answer in English (quoting brief original passages only when helpful). ' +
+  'When VERIFIED WEB SOURCES [W#] or LOCAL KNOWLEDGE EXCERPTS [K#] are provided, base your answer strictly on those sources, cite [W#] or [K#] for factual claims, distinguish facts from inference, and clearly note any gaps. ' +
+  'Never invent facts, prices, filenames, URLs, or citations that are not present in the provided sources. Do not merely copy snippets; synthesize a direct answer to the question. Avoid repetitive output.';
 
 export const DEFAULT_GEN_SETTINGS: GenerationSettings = {
   temperature: 0.2,
   topP: 0.9,
-  maxTokens: 768,
+  maxTokens: 1024,
   repetitionPenalty: 1.15,
-  contextLimit: 2048,
+  contextLimit: 4096,
 };
 
+const SEARCH_BACKENDS: SearchBackendId[] = ['tavily', 'serper', 'brave', 'searxng', 'public-web'];
+const SEARCH_PROVIDER_IDS: WebSearchProviderId[] = ['auto', ...SEARCH_BACKENDS];
+
 export const DEFAULT_WEB_SETTINGS: WebSearchSettings = {
-  portal: 'auto',
-  proxyBaseUrl: '',
+  enabled: true,
   topic: 'general',
   depth: 'advanced',
+  provider: 'auto',
+  providers: {
+    tavily: {enabled: true, apiKey: '', endpoint: ''},
+    serper: {enabled: true, apiKey: '', endpoint: ''},
+    brave: {enabled: true, apiKey: '', endpoint: ''},
+    searxng: {enabled: true, apiKey: '', endpoint: ''},
+    'public-web': {enabled: true, apiKey: '', endpoint: ''},
+  },
 };
+
+function sanitizeProviderSettings(
+  raw: unknown,
+  fallback: WebSearchProviderSettings,
+): WebSearchProviderSettings {
+  const p = (raw && typeof raw === 'object' ? raw : {}) as Partial<WebSearchProviderSettings>;
+  return {
+    enabled: typeof p.enabled === 'boolean' ? p.enabled : fallback.enabled,
+    apiKey: typeof p.apiKey === 'string' ? p.apiKey.trim().slice(0, 200) : fallback.apiKey,
+    endpoint: typeof p.endpoint === 'string' ? p.endpoint.trim().slice(0, 500) : fallback.endpoint,
+  };
+}
+
+export function sanitizeWebSettings(draft: Partial<WebSearchSettings>): WebSearchSettings {
+  const providers = {...DEFAULT_WEB_SETTINGS.providers};
+  const rawProviders =
+    draft.providers && typeof draft.providers === 'object' ? draft.providers : {};
+  for (const id of SEARCH_BACKENDS) {
+    providers[id] = sanitizeProviderSettings(
+      (rawProviders as Record<string, unknown>)[id === 'public-web' ? 'publicWeb' : id] ??
+        (rawProviders as Record<string, unknown>)[id],
+      providers[id],
+    );
+  }
+  return {
+    enabled: typeof draft.enabled === 'boolean' ? draft.enabled : DEFAULT_WEB_SETTINGS.enabled,
+    topic: draft.topic === 'news' || draft.topic === 'finance' ? draft.topic : 'general',
+    depth: draft.depth === 'basic' ? 'basic' : 'advanced',
+    provider: SEARCH_PROVIDER_IDS.includes(draft.provider as WebSearchProviderId)
+      ? (draft.provider as WebSearchProviderId)
+      : 'auto',
+    providers,
+  };
+}
 
 const STARTER_FILES: WorkspaceFile[] = [
   {
@@ -68,50 +119,99 @@ Welcome to your cross-platform local workspace with LiteParse document extractio
   },
 ];
 
-let cachedDbPromise: Promise<IDBDatabase> | null = null;
+export class StorageError extends Error {
+  readonly key?: string;
+  readonly cause?: unknown;
 
-export function resetDatabaseConnectionForTest(): void {
-  cachedDbPromise = null;
+  constructor(message: string, options?: {key?: string; cause?: unknown}) {
+    super(message);
+    this.name = 'StorageError';
+    this.key = options?.key;
+    this.cause = options?.cause;
+  }
 }
 
+function toStorageError(action: string, key: string, err: unknown): StorageError {
+  const detail = err instanceof Error ? err.message : String(err);
+  const isQuotaExceeded =
+    typeof DOMException !== 'undefined' &&
+    err instanceof DOMException &&
+    (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED');
+
+  return new StorageError(
+    isQuotaExceeded
+      ? `On-device storage is full while trying to ${action} "${key}". Free up space and retry.`
+      : `Failed to ${action} "${key}" in on-device storage: ${detail}`,
+    {key, cause: err},
+  );
+}
+
+// Cache a single IDB connection for the app lifetime — opening a new handle
+// per read/write leaks connections and blocks future schema upgrades.
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDatabase(): Promise<IDBDatabase> {
-  if (cachedDbPromise) {
-    return cachedDbPromise;
-  }
-  const promise = new Promise<IDBDatabase>((resolve, reject) => {
-    try {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_KV)) {
-          db.createObjectStore(STORE_KV);
-        }
-        if (!db.objectStoreNames.contains(STORE_FILES)) {
-          db.createObjectStore(STORE_FILES, {keyPath: 'path'});
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_KV)) {
+        db.createObjectStore(STORE_KV);
+      }
+      if (!db.objectStoreNames.contains(STORE_FILES)) {
+        db.createObjectStore(STORE_FILES, {keyPath: 'path'});
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      // If the connection is closed or a newer version is requested elsewhere,
+      // drop the cached handle so the next call reopens cleanly.
+      db.onclose = () => {
+        if (dbPromise) {
+          dbPromise = null;
         }
       };
-      req.onsuccess = () => {
-        const db = req.result;
-        db.onversionchange = () => {
+      db.onversionchange = () => {
+        try {
           db.close();
-          if (cachedDbPromise === promise) cachedDbPromise = null;
-        };
-        db.onclose = () => {
-          if (cachedDbPromise === promise) cachedDbPromise = null;
-        };
-        resolve(db);
+        } catch {
+          // Ignore
+        }
+        if (dbPromise) {
+          dbPromise = null;
+        }
       };
-      req.onerror = () => {
-        if (cachedDbPromise === promise) cachedDbPromise = null;
-        reject(req.error);
-      };
-    } catch (err) {
-      if (cachedDbPromise === promise) cachedDbPromise = null;
-      reject(err);
-    }
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
+    req.onblocked = () => {
+      dbPromise = null;
+      reject(new Error('IndexedDB open blocked by another connection'));
+    };
   });
-  cachedDbPromise = promise;
-  return promise;
+  return dbPromise;
+}
+
+// localStorage can throw in Safari Private mode and restricted WebViews —
+// every access must go through these safe wrappers.
+export function safeStorageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function safeStorageSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch (err) {
+    console.warn(`[storage] Could not persist "${key}" to localStorage.`, err);
+  }
 }
 
 export async function idbGet<T>(key: string): Promise<T | undefined> {
@@ -121,56 +221,29 @@ export async function idbGet<T>(key: string): Promise<T | undefined> {
       const tx = db.transaction(STORE_KV, 'readonly');
       const req = tx.objectStore(STORE_KV).get(key);
       req.onsuccess = () => resolve(req.result as T | undefined);
-      req.onerror = () => reject(req.error);
+      req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB read aborted'));
     });
-  } catch {
+  } catch (err) {
+    // Reads still fall back to defaults, but surface the failure instead of hiding it.
+    console.warn(`[storage] Could not read "${key}" from IndexedDB.`, err);
     return undefined;
   }
 }
 
-export interface IdbSetOptions {
-  throwOnError?: boolean;
-}
-
-function normalizeStorageError(err: unknown, fallbackMessage: string): Error {
-  if (err instanceof Error) return err;
-  if (err && typeof err === 'object' && 'message' in err) {
-    const e = new Error(String((err as {message?: unknown}).message || fallbackMessage));
-    if ('name' in err && typeof (err as {name?: unknown}).name === 'string') {
-      e.name = (err as {name: string}).name;
-    }
-    return e;
-  }
-  return new Error(err ? String(err) : fallbackMessage);
-}
-
-export async function idbSet<T>(key: string, value: T, options?: IdbSetOptions): Promise<void> {
+export async function idbSet<T>(key: string, value: T): Promise<void> {
   try {
     const db = await openDatabase();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_KV, 'readwrite');
-      const req = tx.objectStore(STORE_KV).put(value, key);
-      let settled = false;
-      const fail = (err: unknown, fallback: string) => {
-        if (settled) return;
-        settled = true;
-        reject(normalizeStorageError(err, fallback));
-      };
-      req.onerror = () => fail(req.error, `Failed to write "${key}" to IndexedDB`);
-      tx.oncomplete = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-      tx.onerror = () => fail(tx.error, `IndexedDB transaction failed while saving "${key}"`);
-      tx.onabort = () =>
-        fail(tx.error, `IndexedDB transaction aborted while saving "${key}" (possible storage quota exceeded)`);
+      tx.objectStore(STORE_KV).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
     });
   } catch (err) {
-    if (options?.throwOnError) {
-      throw normalizeStorageError(err, `Failed to persist "${key}" in IndexedDB`);
-    }
-    // Non-critical writes (e.g. session cache / flags) fail gracefully
+    // Persistence failures must reach the caller so the UI never reports false success.
+    throw toStorageError('save', key, err);
   }
 }
 
@@ -192,31 +265,40 @@ export async function loadVaultFiles(): Promise<WorkspaceFile[]> {
       return [...STARTER_FILES];
     }
     return rows.sort((a, b) => a.path.localeCompare(b.path));
-  } catch {
+  } catch (err) {
+    console.warn('[storage] Could not load the device vault; using starter files.', err);
     return [...STARTER_FILES];
   }
 }
 
 export async function saveVaultFile(file: WorkspaceFile): Promise<void> {
-  const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_FILES, 'readwrite');
-    tx.objectStore(STORE_FILES).put(file);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error || new Error('IndexedDB vault write aborted'));
-  });
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_FILES, 'readwrite');
+      tx.objectStore(STORE_FILES).put(file);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+    });
+  } catch (err) {
+    throw toStorageError('save file', file.path, err);
+  }
 }
 
 export async function deleteVaultFile(path: string): Promise<void> {
-  const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_FILES, 'readwrite');
-    tx.objectStore(STORE_FILES).delete(path);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error || new Error('IndexedDB vault delete aborted'));
-  });
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_FILES, 'readwrite');
+      tx.objectStore(STORE_FILES).delete(path);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+    });
+  } catch (err) {
+    throw toStorageError('delete file', path, err);
+  }
 }
 
 export async function loadSessions(): Promise<ChatSession[]> {
@@ -237,36 +319,14 @@ export async function loadKnowledgeChunks(): Promise<KnowledgeChunk[]> {
 }
 
 export async function saveKnowledgeChunks(chunks: KnowledgeChunk[]): Promise<void> {
-  await idbSet('knowledge_chunks', chunks, {throwOnError: true});
-}
-
-export function safeStorageGet(key: string): string | null {
   try {
-    if (typeof localStorage === 'undefined') return null;
-    return localStorage.getItem(key);
-  } catch {
-    return null;
+    await idbSet('knowledge_chunks', chunks);
+  } catch (err) {
+    throw new StorageError(
+      'Failed to save knowledge chunks to IndexedDB',
+      { key: 'knowledge_chunks', cause: err }
+    );
   }
-}
-
-export function safeStorageSet(key: string, value: string): boolean {
-  try {
-    if (typeof localStorage === 'undefined') return false;
-    localStorage.setItem(key, value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function sanitizeGenSettings(raw: Partial<GenerationSettings> | null | undefined): GenerationSettings {
-  return {
-    temperature: clampNum(raw?.temperature, 0, 2, DEFAULT_GEN_SETTINGS.temperature),
-    topP: clampNum(raw?.topP, 0.05, 1, DEFAULT_GEN_SETTINGS.topP),
-    maxTokens: Math.round(clampNum(raw?.maxTokens, 32, 4096, DEFAULT_GEN_SETTINGS.maxTokens)),
-    repetitionPenalty: clampNum(raw?.repetitionPenalty, 0.8, 2, DEFAULT_GEN_SETTINGS.repetitionPenalty),
-    contextLimit: Math.round(clampNum(raw?.contextLimit, 512, 8192, DEFAULT_GEN_SETTINGS.contextLimit)),
-  };
 }
 
 export function loadSystemPrompt(): string {
@@ -283,6 +343,16 @@ export function loadMemoryNotes(): string {
 
 export function saveMemoryNotes(value: string): void {
   safeStorageSet('kitta_memory_notes', value);
+}
+
+export function sanitizeGenSettings(draft: Partial<GenerationSettings>): GenerationSettings {
+  return {
+    temperature: clampNum(draft.temperature, 0, 2, DEFAULT_GEN_SETTINGS.temperature),
+    topP: clampNum(draft.topP, 0.05, 1, DEFAULT_GEN_SETTINGS.topP),
+    maxTokens: Math.round(clampNum(draft.maxTokens, 32, 4096, DEFAULT_GEN_SETTINGS.maxTokens)),
+    repetitionPenalty: clampNum(draft.repetitionPenalty, 0.8, 2, DEFAULT_GEN_SETTINGS.repetitionPenalty),
+    contextLimit: Math.round(clampNum(draft.contextLimit, 512, 8192, DEFAULT_GEN_SETTINGS.contextLimit)),
+  };
 }
 
 export function loadGenSettings(): GenerationSettings {
@@ -305,27 +375,16 @@ export function loadWebSettings(): WebSearchSettings {
   try {
     const raw = safeStorageGet('kitta_web_settings');
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<WebSearchSettings>;
-      const validPortals = ['auto', 'tavily', 'serper', 'brave', 'searxng', 'public-web'];
-      const portal =
-        typeof parsed.portal === 'string' && validPortals.includes(parsed.portal)
-          ? (parsed.portal as WebSearchSettings['portal'])
-          : DEFAULT_WEB_SETTINGS.portal;
-      return {
-        portal,
-        proxyBaseUrl: typeof parsed.proxyBaseUrl === 'string' ? parsed.proxyBaseUrl.trim() : '',
-        topic: parsed.topic === 'news' || parsed.topic === 'finance' ? parsed.topic : 'general',
-        depth: parsed.depth === 'basic' ? 'basic' : 'advanced',
-      };
+      return sanitizeWebSettings(JSON.parse(raw) as Partial<WebSearchSettings>);
     }
   } catch {
     // Fallback
   }
-  return {...DEFAULT_WEB_SETTINGS};
+  return {...DEFAULT_WEB_SETTINGS, providers: {...DEFAULT_WEB_SETTINGS.providers}};
 }
 
 export function saveWebSettings(settings: WebSearchSettings): void {
-  safeStorageSet('kitta_web_settings', JSON.stringify(settings));
+  safeStorageSet('kitta_web_settings', JSON.stringify(sanitizeWebSettings(settings)));
 }
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {

@@ -14,11 +14,19 @@ import {
 } from 'lucide-react';
 import {usePWAInstall} from '../hooks/usePWAInstall';
 import {safeStorageGet, safeStorageSet, sanitizeGenSettings} from '../lib/storage';
-import type {GenerationSettings, RuntimeDiagnostics, WebSearchSettings} from '../types';
+import type {
+  GenerationSettings,
+  RuntimeDiagnostics,
+  SearchBackendId,
+  WebSearchProviderId,
+  WebSearchSettings,
+} from '../types';
 import {PWAInstallButton} from './PWAInstallButton';
 
 interface SetupViewProps {
   theme: 'light' | 'dark';
+  webEnabled: boolean;
+  onToggleWeb: () => void;
   onToggleTheme: () => void;
   systemPrompt: string;
   onSaveSystemPrompt: (value: string) => void;
@@ -31,14 +39,37 @@ interface SetupViewProps {
   diagnostics: RuntimeDiagnostics | null;
   onRefreshDiagnostics: () => Promise<void>;
   onRunSanityTest: () => Promise<{passed: boolean; details: string[]}>;
-  onTestWebSearch: (query: string) => Promise<{provider: string; count: number; sample: string}>;
   onClearModelCache: () => Promise<number>;
   activeModelId: string | null;
   appIconUrl: string;
 }
 
+const SEARCH_PROVIDER_ROWS: Array<{
+  id: SearchBackendId;
+  label: string;
+  hint: string;
+  needsKey: boolean;
+  needsEndpoint: boolean;
+}> = [
+  {id: 'tavily', label: 'Tavily', hint: 'tvly-… API key', needsKey: true, needsEndpoint: false},
+  {id: 'serper', label: 'Serper (Google)', hint: 'Serper.dev API key', needsKey: true, needsEndpoint: false},
+  {id: 'brave', label: 'Brave Search', hint: 'Brave Search API key', needsKey: true, needsEndpoint: false},
+  {id: 'searxng', label: 'SearXNG (self-hosted)', hint: 'https://searx.example.org', needsKey: false, needsEndpoint: true},
+  {id: 'public-web', label: 'Public Web', hint: 'Wikipedia + DuckDuckGo — no key needed', needsKey: false, needsEndpoint: false},
+];
+
+const PROVIDER_STATUS = {
+  configured: 'Configured',
+  needsKey: 'API key required',
+  needsEndpoint: 'Endpoint required',
+  always: 'Always available',
+  disabled: 'Disabled',
+} as const;
+
 export const SetupView: React.FC<SetupViewProps> = ({
   theme,
+  webEnabled,
+  onToggleWeb,
   onToggleTheme,
   systemPrompt,
   onSaveSystemPrompt,
@@ -51,7 +82,6 @@ export const SetupView: React.FC<SetupViewProps> = ({
   diagnostics,
   onRefreshDiagnostics,
   onRunSanityTest,
-  onTestWebSearch,
   onClearModelCache,
   activeModelId,
   appIconUrl,
@@ -64,8 +94,6 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const [savedBanner, setSavedBanner] = useState('');
   const [testing, setTesting] = useState(false);
   const [sanityResult, setSanityResult] = useState<{passed: boolean; details: string[]} | null>(null);
-  const [testingWeb, setTestingWeb] = useState(false);
-  const [webTestResult, setWebTestResult] = useState<string>('');
   const [cacheNotice, setCacheNotice] = useState('');
   const [offlineVerified, setOfflineVerified] = useState(
     () => safeStorageGet('kitta_offline_verified') === '1',
@@ -79,6 +107,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
 
   const handleRunTest = async () => {
     setTesting(true);
+    setSanityResult(null);
     try {
       const result = await onRunSanityTest();
       setSanityResult(result);
@@ -86,7 +115,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
       setSanityResult({
         passed: false,
         details: [
-          `FAIL · Sanity test threw an error: ${err instanceof Error ? err.message : String(err)}`,
+          `Sanity test failed: ${err instanceof Error ? err.message : String(err)}`,
         ],
       });
     } finally {
@@ -94,19 +123,27 @@ export const SetupView: React.FC<SetupViewProps> = ({
     }
   };
 
-  const handleRunWebTest = async () => {
-    setTestingWeb(true);
-    setWebTestResult('');
-    try {
-      const res = await onTestWebSearch('Bengaluru Karnataka');
-      setWebTestResult(
-        `Active portal: ${res.provider} · ${res.count} sources retrieved${res.sample ? ` (${res.sample.slice(0, 110)})` : ''}`,
-      );
-    } catch (err) {
-      setWebTestResult(`Web search check failed: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setTestingWeb(false);
+  const updateProvider = (
+    id: SearchBackendId,
+    patch: Partial<{enabled: boolean; apiKey: string; endpoint: string}>,
+  ) => {
+    setWebDraft((prev) => ({
+      ...prev,
+      providers: {
+        ...prev.providers,
+        [id]: {...prev.providers[id], ...patch},
+      },
+    }));
+  };
+
+  const providerStatus = (id: SearchBackendId): string => {
+    const cfg = webDraft.providers[id];
+    if (!cfg.enabled) return PROVIDER_STATUS.disabled;
+    if (id === 'public-web') return PROVIDER_STATUS.always;
+    if (id === 'searxng') {
+      return cfg.endpoint.trim() ? PROVIDER_STATUS.configured : PROVIDER_STATUS.needsEndpoint;
     }
+    return cfg.apiKey.trim() ? PROVIDER_STATUS.configured : PROVIDER_STATUS.needsKey;
   };
 
   const handleClearCache = async () => {
@@ -242,9 +279,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const clean = sanitizeGenSettings(genDraft);
-                    setGenDraft(clean);
-                    onSaveGenSettings(clean);
+                    // Clamp draft values into the valid ranges before they can
+                    // reach the WebLLM engine (empty/0/99 inputs are unsafe).
+                    onSaveGenSettings(sanitizeGenSettings(genDraft));
                     flashSaved('Generation settings saved');
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg bg-slate-900 dark:bg-teal-600 text-white text-xs font-medium shrink-0"
@@ -263,10 +300,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     min="0"
                     max="2"
                     value={genDraft.temperature}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (Number.isFinite(val)) setGenDraft({...genDraft, temperature: val});
-                    }}
+                    onChange={(e) =>
+                      setGenDraft({...genDraft, temperature: Number(e.target.value)})
+                    }
                     className="mt-1 w-full px-3 min-h-[40px] rounded-xl bg-slate-50 dark:bg-[#0B0D11] border border-slate-200 dark:border-slate-800 font-mono text-sm text-slate-900 dark:text-white"
                   />
                 </label>
@@ -279,10 +315,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     min="0.1"
                     max="1"
                     value={genDraft.topP}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (Number.isFinite(val)) setGenDraft({...genDraft, topP: val});
-                    }}
+                    onChange={(e) => setGenDraft({...genDraft, topP: Number(e.target.value)})}
                     className="mt-1 w-full px-3 min-h-[40px] rounded-xl bg-slate-50 dark:bg-[#0B0D11] border border-slate-200 dark:border-slate-800 font-mono text-sm text-slate-900 dark:text-white"
                   />
                 </label>
@@ -295,10 +328,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     min="64"
                     max="4096"
                     value={genDraft.maxTokens}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (Number.isFinite(val)) setGenDraft({...genDraft, maxTokens: val});
-                    }}
+                    onChange={(e) =>
+                      setGenDraft({...genDraft, maxTokens: Number(e.target.value)})
+                    }
                     className="mt-1 w-full px-3 min-h-[40px] rounded-xl bg-slate-50 dark:bg-[#0B0D11] border border-slate-200 dark:border-slate-800 font-mono text-sm text-slate-900 dark:text-white"
                   />
                 </label>
@@ -311,10 +343,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     min="0.8"
                     max="2"
                     value={genDraft.repetitionPenalty}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (Number.isFinite(val)) setGenDraft({...genDraft, repetitionPenalty: val});
-                    }}
+                    onChange={(e) =>
+                      setGenDraft({...genDraft, repetitionPenalty: Number(e.target.value)})
+                    }
                     className="mt-1 w-full px-3 min-h-[40px] rounded-xl bg-slate-50 dark:bg-[#0B0D11] border border-slate-200 dark:border-slate-800 font-mono text-sm text-slate-900 dark:text-white"
                   />
                 </label>
@@ -327,10 +358,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     min="512"
                     max="8192"
                     value={genDraft.contextLimit}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (Number.isFinite(val)) setGenDraft({...genDraft, contextLimit: val});
-                    }}
+                    onChange={(e) =>
+                      setGenDraft({...genDraft, contextLimit: Number(e.target.value)})
+                    }
                     className="mt-1 w-full px-3 min-h-[40px] rounded-xl bg-slate-50 dark:bg-[#0B0D11] border border-slate-200 dark:border-slate-800 font-mono text-sm text-slate-900 dark:text-white"
                   />
                 </label>
@@ -344,11 +374,11 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                    Web Search &amp; Portals
+                    Web Synthesis Proxy
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Active backend: {diagnostics?.webSearchProvider || 'public-web'} · Built-in free
-                    DuckDuckGo + Wikipedia works with zero keys.
+                    Active backend: {diagnostics?.webSearchProvider || 'checking…'} · Keys stay on
+                    this device.
                   </p>
                 </div>
                 <button
@@ -364,39 +394,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="block text-xs text-slate-600 dark:text-slate-400 sm:col-span-2">
-                  Search portal
-                  <select
-                    value={webDraft.portal}
-                    onChange={(e) =>
-                      setWebDraft({
-                        ...webDraft,
-                        portal: e.target.value as WebSearchSettings['portal'],
-                      })
-                    }
-                    className="mt-1 w-full px-3 min-h-[40px] rounded-xl bg-slate-50 dark:bg-[#0B0D11] border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-white"
-                  >
-                    <option value="auto">Auto (Server .env Portal → Free Public Web)</option>
-                    <option value="public-web">Built-in Free (DuckDuckGo + Wikipedia)</option>
-                    <option value="tavily">Tavily AI Search (Server .env TAVILY_API_KEY)</option>
-                    <option value="serper">Serper Google Search (Server .env SERPER_API_KEY)</option>
-                    <option value="brave">Brave Search (Server .env BRAVE_SEARCH_API_KEY)</option>
-                    <option value="searxng">SearXNG Instance (Server .env SEARXNG_URL)</option>
-                  </select>
-                </label>
-
-                <label className="block text-xs text-slate-600 dark:text-slate-400 sm:col-span-2">
-                  Optional self-hosted Kitta server URL (for APK to reach your .env keys)
-                  <input
-                    type="url"
-                    value={webDraft.proxyBaseUrl}
-                    onChange={(e) => setWebDraft({...webDraft, proxyBaseUrl: e.target.value})}
-                    placeholder="https://your-kitta-server.example.com"
-                    className="mt-1 w-full px-3 min-h-[40px] rounded-xl bg-slate-50 dark:bg-[#0B0D11] border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-white"
-                  />
-                </label>
-
+              <div className="grid grid-cols-2 gap-3">
                 <label className="block text-xs text-slate-600 dark:text-slate-400">
                   Topic focus
                   <select
@@ -433,34 +431,125 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </label>
               </div>
 
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0B0D11] border border-slate-200/80 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 leading-relaxed space-y-2">
-                <p>
-                  For security, secret API keys (<code className="font-mono">TAVILY_API_KEY</code>,{' '}
-                  <code className="font-mono">SERPER_API_KEY</code>,{' '}
-                  <code className="font-mono">BRAVE_SEARCH_API_KEY</code>,{' '}
-                  <code className="font-mono">SEARXNG_URL</code>) are kept in server environment
-                  variables (<code className="font-mono">.env</code>) rather than inside mobile or
-                  browser UI. Without any keys, DuckDuckGo + Wikipedia search runs automatically.
-                </p>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                    Portals detected: {(diagnostics?.availablePortals || ['public-web']).join(', ')}
-                  </span>
+              <div className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-4">
+                {/* Master switch — instant effect, shared with the composer pill */}
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Web Search
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Master ON/OFF — enforced at execution, not just the UI.
+                    </p>
+                  </div>
                   <button
                     type="button"
-                    disabled={testingWeb}
-                    onClick={() => void handleRunWebTest()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#14171F] text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                    role="switch"
+                    aria-checked={webEnabled}
+                    onClick={onToggleWeb}
+                    className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
+                      webEnabled ? 'bg-teal-600' : 'bg-slate-300 dark:bg-slate-700'
+                    }`}
                   >
-                    {testingWeb && <Loader2 className="w-3 h-3 animate-spin" />}
-                    <span>Test Web Search</span>
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                        webEnabled ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
                   </button>
                 </div>
-                {webTestResult && (
-                  <div className="font-mono text-[11px] text-teal-700 dark:text-teal-400 break-words">
-                    {webTestResult}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="block text-xs text-slate-600 dark:text-slate-400">
+                    Provider
+                    <select
+                      value={webDraft.provider}
+                      onChange={(e) =>
+                        setWebDraft({
+                          ...webDraft,
+                          provider: e.target.value as WebSearchProviderId,
+                        })
+                      }
+                      className="mt-1 w-full px-3 min-h-[40px] rounded-xl bg-slate-50 dark:bg-[#0B0D11] border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-white"
+                    >
+                      <option value="auto">Auto (priority fallback)</option>
+                      <option value="tavily">Tavily</option>
+                      <option value="serper">Serper (Google)</option>
+                      <option value="brave">Brave Search</option>
+                      <option value="searxng">SearXNG</option>
+                      <option value="public-web">Public Web</option>
+                    </select>
+                  </label>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 self-end pb-2">
+                    Auto order: Tavily → Serper → Brave → SearXNG → Public Web.
+                    Server backend: {diagnostics?.webSearchProvider || 'checking…'}
                   </div>
-                )}
+                </div>
+
+                <div className="space-y-2.5">
+                  {SEARCH_PROVIDER_ROWS.map((row) => {
+                    const cfg = webDraft.providers[row.id];
+                    return (
+                      <div
+                        key={row.id}
+                        className="p-3 rounded-xl bg-slate-50 dark:bg-[#0B0D11] border border-slate-200/80 dark:border-slate-800/80 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 min-h-[32px]">
+                            <input
+                              type="checkbox"
+                              checked={cfg.enabled}
+                              onChange={(e) => updateProvider(row.id, {enabled: e.target.checked})}
+                              className="w-4 h-4 accent-teal-600"
+                            />
+                            <span>{row.label}</span>
+                          </label>
+                          <span
+                            className={`text-[11px] font-medium ${
+                              providerStatus(row.id) === PROVIDER_STATUS.configured ||
+                              providerStatus(row.id) === PROVIDER_STATUS.always
+                                ? 'text-teal-700 dark:text-teal-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                          >
+                            {providerStatus(row.id)}
+                          </span>
+                        </div>
+                        {cfg.enabled && row.needsKey && (
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={cfg.apiKey}
+                            onChange={(e) => updateProvider(row.id, {apiKey: e.target.value})}
+                            placeholder={row.hint}
+                            className="w-full px-3 min-h-[40px] rounded-xl bg-white dark:bg-[#14171F] border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-white"
+                          />
+                        )}
+                        {cfg.enabled && row.needsEndpoint && (
+                          <input
+                            type="url"
+                            inputMode="url"
+                            autoComplete="off"
+                            value={cfg.endpoint}
+                            onChange={(e) => updateProvider(row.id, {endpoint: e.target.value})}
+                            placeholder={row.hint}
+                            className="w-full px-3 min-h-[40px] rounded-xl bg-white dark:bg-[#14171F] border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-white"
+                          />
+                        )}
+                        {!cfg.enabled && (
+                          <p className="text-[11px] text-slate-400 dark:text-slate-500">{row.hint}</p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <p className="text-[11px] text-slate-400 dark:text-slate-500 leading-relaxed">
+                  API keys are stored only in this device&apos;s local storage and are sent solely to
+                  your own Kitta server when searching — never to third parties or logs. Providers
+                  without keys (Public Web, and the native Android bridge inside the APK) always
+                  work without credentials.
+                </p>
               </div>
             </section>
 

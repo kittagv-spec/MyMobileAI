@@ -1,0 +1,1637 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>KAMA Mobile AI V4.3.0 Fast Web Synthesis</title>
+<style>
+:root{--bg:#000;--s:#111;--s2:#1d1d1d;--t:#e8e8e8;--m:#8a8a8a;--a:#4a90e2;--b:#333;--ok:#2e7d32;--bad:#a33}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--t);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+button,input,textarea{font:inherit}button{cursor:pointer}button:disabled{opacity:.45}
+#app{height:100%;max-width:900px;margin:auto;display:flex;flex-direction:column}
+header{display:flex;justify-content:space-between;align-items:center;padding:12px 15px;background:var(--s);border-bottom:1px solid var(--b)}
+.brand{font-weight:800;letter-spacing:1px;color:var(--a)}#status{font-size:11px;color:var(--m)}
+nav{display:flex;background:var(--s);border-bottom:1px solid var(--b)}nav button{flex:1;background:none;border:0;color:var(--m);padding:10px 2px;font-size:11px;font-weight:700}nav button.active{color:var(--t);border-bottom:2px solid var(--a)}
+#notice{padding:8px 14px;min-height:34px;border-bottom:1px solid var(--b);font-size:12px;color:var(--a)}
+.view{display:none;flex:1;overflow:auto}.view.active{display:flex;flex-direction:column}.pad{padding:14px}
+.card{background:var(--s2);border:1px solid var(--b);border-radius:12px;padding:14px;margin-bottom:12px}
+h3{margin:0 0 9px;font-size:14px}p{margin:7px 0;color:var(--m);font-size:12px;line-height:1.5}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.badge{display:inline-block;border:1px solid var(--b);border-radius:99px;padding:3px 8px;font-size:10px}.ok{color:#7bdc83}.bad{color:#ff7777}
+.action{border:1px solid var(--b);background:#151515;color:var(--t);border-radius:9px;padding:10px 13px;font-weight:700}.primary{background:var(--a);border-color:var(--a);color:white}.danger{background:#4b1818}
+.model{display:flex;justify-content:space-between;gap:10px;align-items:center}.model-name{font-weight:700;font-size:13px;overflow-wrap:anywhere}.model-meta{color:var(--m);font-size:10px;margin-top:3px}
+#chatlog{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:10px}.msg{max-width:89%;padding:11px 14px;border-radius:15px;line-height:1.5;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}.user{align-self:flex-end;background:#193a5a}.bot{align-self:flex-start;background:var(--s2)}.sys{align-self:center;color:var(--m);font-size:11px;text-align:center}.msg.user::after,.msg.bot::after{content:attr(data-time);display:block;margin-top:5px;font-size:10px;line-height:1.2;opacity:.7;text-align:right}
+#composer{display:flex;gap:8px;padding:10px;background:var(--s);border-top:1px solid var(--b);padding-bottom:max(10px,env(safe-area-inset-bottom))}
+#prompt{flex:1;min-width:0;background:#000;color:var(--t);border:1px solid var(--b);border-radius:22px;padding:12px 15px;outline:none}#send{width:48px;border-radius:50%}#send{width:48px;height:48px;border-radius:50%;display:grid;place-items:center;font-size:20px}#composer.busy #send{background:#4b1818;border-color:#a33;color:#fff;opacity:1}
+#webToggle{white-space:nowrap;padding:9px 10px;font-size:11px}
+#webToggle.on{background:#174f2a;border-color:#2e7d32;color:#9cffaa}
+.searchbox{align-self:stretch;background:#101010;border:1px solid var(--b);border-radius:10px;padding:10px;font-size:11px;color:var(--m)}
+.searchbox a{color:#78aefc;text-decoration:none}.searchbox b{color:var(--t)}
+.chat-top{display:flex;align-items:center;justify-content:space-between;gap:7px;padding:6px 10px}.chat-top #historyStatus{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.history-backdrop{display:none;position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.62)}.history-backdrop.open{display:block}.history-drawer{height:100%;width:min(86vw,360px);display:flex;flex-direction:column;gap:10px;padding:14px;background:#101010;border-right:1px solid #333;box-shadow:12px 0 32px rgba(0,0,0,.45);overflow:hidden}.history-drawer-top{display:flex;align-items:center;justify-content:space-between;gap:8px}.history-drawer-top h3{margin:0}.history-list{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:6px}.history-item{width:100%;display:block;text-align:left;padding:10px;background:#171717;color:var(--t);border:1px solid #333;border-radius:9px}.history-item.active{border-color:var(--a);background:#172434}.history-item-title{display:block;font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.history-item-preview{display:block;margin-top:4px;font-size:11px;color:var(--m);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.history-item-time{display:block;margin-top:5px;font-size:10px;color:#7892ad}
+@media(max-width:480px){.chat-top{padding:5px 8px;gap:5px}.chat-top .action{padding:8px 9px;font-size:11px}.history-drawer{width:min(88vw,340px);padding:12px}.history-item{padding:11px}.history-item-title{font-size:14px}}
+
+textarea{width:100%;min-height:130px;background:#080808;color:var(--t);border:1px solid var(--b);border-radius:9px;padding:10px;resize:vertical}
+.file{padding:9px;border-bottom:1px solid var(--b);font-size:12px}.file small{color:var(--m)}
+pre{white-space:pre-wrap;color:var(--m);font-size:11px}
+</style>
+<style>
+.workspace-grid{display:grid;grid-template-columns:minmax(150px,.35fr) minmax(260px,1fr);gap:10px;margin-top:12px}
+.file-pane,.code-pane,.workspace-tools{border:1px solid #333;border-radius:10px;padding:10px;margin-top:10px}
+.pane-title{display:flex;justify-content:space-between;align-items:center;font-weight:600;margin-bottom:8px}
+.tree{max-height:420px;overflow:auto;font-size:.92em}.tree-item{padding:6px 7px;border-radius:6px;cursor:pointer}.tree-item:hover{background:#222}.tree-dir{font-weight:600}
+#fileEditor{width:100%;min-height:420px;box-sizing:border-box;background:#101010;color:#eee;border:1px solid #333;border-radius:7px;padding:10px;font-family:monospace;font-size:13px;resize:vertical}
+.search-results{max-height:300px;overflow:auto;margin-top:8px}.search-hit{padding:8px;border-bottom:1px solid #333;cursor:pointer}.search-hit:hover{background:#181818}
+.ai-answer{white-space:pre-wrap;margin-top:8px;padding:10px;background:#101010;border-radius:8px;min-height:30px;overflow-wrap:anywhere}.knowledge-list{max-height:260px;overflow:auto}.knowledge-row{padding:7px;border-bottom:1px solid #333;font-size:12px}.knowledge-row small{display:block;color:#999}.source-chip{color:#8ab4f8;font-size:11px}.tree-children{padding-left:13px;border-left:1px solid #333;margin-left:8px}.kb-stat{font-size:11px;color:#9ccc9c;margin-top:7px;line-height:1.5}.kb-progress{margin-top:10px}.kb-progress progress{width:100%;height:12px;accent-color:var(--a)}.kb-progress-text{font-size:10px;color:var(--m);margin-top:5px;overflow-wrap:anywhere}.kb-actions{display:flex;gap:8px;flex-wrap:wrap}.kb-actions button{min-height:42px}
+@media(max-width:700px){.workspace-grid{grid-template-columns:1fr}.file-pane{max-height:260px}#fileEditor{min-height:360px}}
+
+.local-model{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:10px;border:1px solid #333;border-radius:8px;margin-top:8px}.local-model .name{font-weight:600}.local-model .meta{font-size:11px;color:#aaa}.model-source{font-size:10px;color:#6ea8fe;text-transform:uppercase;letter-spacing:.4px}.model-identity{font-size:9px;color:#72d572;text-align:right;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px}
+</style></head>
+<body>
+<div id="app">
+<header><div class="brand">KAMA MOBILE AI <small style="font-size:9px">V4.3.0</small></div><div><div id="status">Bare / Chromium browser test</div><div id="modelIdentity" class="model-identity">MODEL: NONE</div></div></header>
+<nav>
+<button class="tab active" data-v="models">MODELS</button>
+<button class="tab" data-v="chat">CHAT</button>
+<button class="tab" data-v="files">FILES</button>
+<button class="tab" data-v="knowledge">KNOWLEDGE</button>
+<button class="tab" data-v="settings">SETUP</button>
+</nav>
+<div id="notice">Checking Chrome/WebGPU environment…</div>
+
+<section id="models" class="view active"><div class="pad">
+<div class="card"><h3>Bare Browser / Chromium local AI</h3>
+<p>Bare Browser / Chromium local AI. KAMA treats <b>models/</b> as the persistent model source. A local model package is staged into WebLLM's runtime cache when you load it, so the package can be restored after browser-cache clearing.</p>
+<div class="row"><span id="gpu" class="badge">WebGPU: checking</span><span id="secure" class="badge">Secure: checking</span><span id="origin" class="badge">Origin: checking</span></div>
+</div>
+<h3>📦 Local Models</h3>
+<div class="card">
+  <div id="localModelStatus" class="model-meta">Connect a KAMA workspace from FILES to scan its <b>models/</b> folder.</div>
+  <div id="localModelList"></div>
+  <button id="refreshLocalModels" class="action" style="margin-top:8px">↻ Refresh Local Models</button>
+</div>
+<h3>☁️ Available WebLLM Models</h3>
+<div class="card">
+  <label for="modelSearch" class="model-meta">Find a model by name</label>
+  <input id="modelSearch" placeholder="Search models… e.g. Llama 1B" style="width:100%;margin:7px 0;padding:10px;background:#080808;color:#eee;border:1px solid #333;border-radius:8px">
+  <label style="display:flex;gap:8px;align-items:center;font-size:12px;color:#aaa"><input id="showAllModels" type="checkbox"> Show full WebLLM catalogue</label>
+  <div id="modelFilterStatus" class="model-meta" style="margin-top:7px">Showing compact recommended models only.</div>
+</div>
+<div id="modelList"></div>
+<div class="notice" style="margin-top:10px">
+  <b>Folder indexing:</b> Select a parent folder to recursively include supported files in nested subfolders. Direct folder imports use browser-provided File objects. Workspace indexing reacquires Android file handles before reading and retries transient read failures. Each imported document is saved immediately; unsupported files, size limits, failures and nested-file counts are reported.<br><br><b>Previous V4.0.3 diagnostic note:</b> Knowledge indexing now has queued reruns, per-file progress, cancellation, bounded scanning, stale-handle reacquisition and source-level refresh handling. “LOCAL MODEL READY” confirms initialization, not answer quality. If a model returns multilingual gibberish, do not keep using it; test a known simple prompt and record the exact model ID. This build adds a Stop button but does not claim to repair incompatible or corrupted model packages.<br><br>
+  <b>Local model runtime:</b> KAMA can now load a downloaded package directly from <b>models/</b>. It restores the package into WebLLM's cache and then starts WebGPU inference. The physical package remains the source of truth.
+</div>
+</div></section>
+
+<section id="chat" class="view">
+<div class="chat-top"><button id="openHistory" class="action" aria-label="Open chat history">☰ History</button><span id="historyStatus">Chat history saves automatically on this device.</span><button id="clearChat" class="action" style="font-size:11px;padding:6px 9px">Clear</button></div><div id="chatlog"><div class="msg sys">Load a model first.</div></div>
+<div id="composer">
+  <button id="webToggle" class="action" title="Use web search for this message">🌐 Web</button>
+  <input id="prompt" placeholder="Message KAMA…" disabled>
+  <button id="send" class="action primary" type="button" aria-label="Send message" title="Send message" disabled>➤</button>
+</div>
+<div id="historyBackdrop" class="history-backdrop" aria-hidden="true"><aside class="history-drawer" role="dialog" aria-modal="true" aria-label="Chat history"><div class="history-drawer-top"><h3>Chat history</h3><button id="closeHistory" class="action" aria-label="Close chat history">Close</button></div><button id="newChat" class="action primary">＋ New chat</button><div id="historyList" class="history-list"></div></aside></div>
+</section>
+
+<section id="files" class="view"><div class="pad">
+<div class="card"><h3>KamaMobileAI workspace</h3>
+<p>Choose the KAMA workspace folder once. KAMA remembers the folder and reconnects automatically on later launches.</p>
+<button id="choose" class="action primary">📁 Connect KAMA Workspace</button> <button id="reconnectWorkspace" class="action">Reconnect</button>
+<div id="fileStatus" style="font-size:11px;color:var(--m);margin-top:9px">Checking saved workspace…</div>
+</div>
+<div class="card"><h3>Workspace</h3><pre>KamaMobileAI/
+├── models/
+├── projects/
+├── knowledge/
+├── data/
+│   └── chat_history.json
+├── indexes/
+├── configs/
+└── logs/</pre></div>
+<div id="filesList" class="card"><h3>Selected workspace files</h3><div class="file">No workspace selected.</div></div>
+<section id="projectPanel" class="panel">
+<h2>📁 Project Workspace</h2>
+<div id="projectStatus" class="notice">No project folder selected.</div>
+<div class="workspace-grid">
+<div class="file-pane"><div class="pane-title">Project Files</div><div id="fileTree" class="tree">Open a project folder to begin.</div></div>
+<div class="code-pane"><div class="pane-title"><span id="activeFile">No file selected</span><span><button id="askFile" disabled>🤖 Ask KAMA</button><button id="saveFile" disabled>💾 Save</button></span></div><textarea id="fileEditor" spellcheck="false" placeholder="Select a supported text/code file."></textarea></div>
+</div>
+<div class="workspace-tools"><div><input id="fileSearch" placeholder="🔎 Search project files..."><button id="searchProject">Search</button></div><div id="searchResults" class="search-results"></div></div>
+<div class="workspace-tools"><div class="pane-title">🤖 Project AI</div><textarea id="projectQuestion" rows="3" placeholder="Ask about the selected file or project..."></textarea><button id="askProject">Ask KAMA</button><div id="projectAnswer" class="ai-answer"></div></div>
+<details class="workspace-tools"><summary>Workspace folders</summary><pre>KamaMobileAI/
+├── .env/
+│   └── tavily.env
+├── models/
+├── projects/
+├── knowledge/
+├── data/
+│   └── chat_history.json
+├── indexes/
+├── configs/
+│   ├── system_prompt.txt
+│   ├── memory.md
+│   └── app_settings.json
+└── logs/</pre><div class="notice">Persistent settings are stored in the workspace. Clearing Chrome site/cache data can remove the remembered workspace permission and WebLLM browser cache, but the KAMA workspace files remain on the phone.</div></details>
+</section>
+</div></section>
+
+<section id="knowledge" class="view"><div class="pad">
+<div class="card"><h3>🧠 KAMA Knowledge Base</h3><p>Select a complete folder to import and recursively index its supported documents, including files in nested subfolders. Folder import reads browser-provided File objects directly, avoiding Android directory-handle NotReadableError problems. The index remains on the device in indexes/kama-knowledge-index.json. Standard Chat does not load or search this index; Project AI and Knowledge search use it only when requested.</p>
+<div class="kb-actions"><button id="importKnowledgeFolder" class="action primary">＋ Add folder</button><input id="knowledgeFolderPicker" type="file" webkitdirectory directory multiple style="display:none"><button id="indexKnowledge" class="action">↻ Force indexing</button></div>
+<details id="kbFailBox"><summary>Import problems (tap to view)</summary><pre id="kbFailLog" style="white-space:pre-wrap;font-size:12px;max-height:240px;overflow:auto">None yet.</pre></details>
+<div id="knowledgeStatus" class="kb-stat">Connect a workspace to begin.</div><div class="kb-progress"><progress id="knowledgeProgress" max="1" value="0"></progress><div id="knowledgeProgressText" class="kb-progress-text">Waiting for an index operation.</div></div><div id="knowledgeFiles" class="knowledge-list"></div></div>
+<div class="card"><h3>Knowledge search test</h3><input id="knowledgeQuery" placeholder="Search your indexed documents…" style="width:100%;background:#080808;color:#eee;border:1px solid #333;border-radius:8px;padding:10px"><button id="searchKnowledge" class="action" style="margin-top:8px">Search Knowledge</button><div id="knowledgeResults" class="search-results"></div></div>
+<div class="card"><h3>Supported formats</h3><p>Text, Markdown, source code, JSON, CSV, HTML, PDF, DOCX and XLSX. PDF/DOCX/XLSX extraction uses optional browser-side libraries loaded on demand. Large files and unsupported binary formats are skipped with a report.</p><p>Retrieval is local after indexing. No document contents are sent to Tavily. When Web Search is enabled, only the user's query is sent to the search provider.</p></div>
+</div></section>
+
+<section id="settings" class="view"><div class="pad">
+<div class="card"><h3>Runtime diagnostics</h3><div id="diag" style="font-size:11px;line-height:1.8">Testing…</div></div>
+<div class="card"><h3>System prompt</h3><textarea id="systemPrompt">You are KAMA Mobile AI, a precise and helpful assistant running locally on an Android phone. Answer the user's actual question directly, with clear, practical, well-organized responses. Be concise for simple requests and explain steps when useful. Check calculations and code carefully. If a request is ambiguous, state a reasonable assumption or ask one focused question. Separate verified facts from uncertainty; never fabricate citations, document contents, or current facts. Use only the supplied web sources for current claims when web search is enabled, and cite them as [W1], [W2], etc. Do not claim Internet access unless web search is explicitly enabled.</textarea>
+<button id="savePrompt" class="action" style="margin-top:8px">Save system prompt</button>
+<div id="promptPersistStatus" style="font-size:11px;color:var(--m);margin-top:8px">System prompt: browser storage</div>
+</div>
+<div class="card"><h3>🧠 Persistent Memory</h3><p>Facts and instructions you explicitly place here are added to KAMA's local context. This file stays in configs/memory.md. Do not put passwords, API secrets or sensitive credentials here.</p><textarea id="memoryNotes" placeholder="Add durable preferences, project conventions, recurring requirements…" style="min-height:110px"></textarea><div class="row" style="margin-top:8px"><button id="saveMemory" class="action">Save memory</button><button id="clearMemory" class="action danger">Clear memory</button></div><div id="memoryStatus" class="model-meta">Memory is stored in the connected workspace.</div></div>
+<div class="card">
+<h3>💾 Persistent KAMA Settings</h3>
+<p>KAMA stores important settings in the connected workspace, not only in Chrome storage.</p>
+<pre style="font-size:11px;line-height:1.6">.env/
+  tavily.env
+configs/
+  system_prompt.txt
+  app_settings.json</pre>
+<div id="persistStatus" style="font-size:11px;color:var(--m)">Connect the KAMA workspace to enable persistent storage.</div>
+</div>
+<div class="card">
+<h3>Web Search Tool</h3>
+<p>When enabled in Chat, KAMA sends the query to Tavily, receives fresh web results, and gives those results to the local model as context. The LLM itself remains on-device. A Tavily API key is required for this browser-only implementation.</p>
+<input id="tavilyKey" type="password" placeholder="tvly-… (stored only in this browser)" style="width:100%;background:#080808;color:var(--t);border:1px solid var(--b);border-radius:9px;padding:10px">
+<div class="row" style="margin-top:8px">
+<select id="webTopic" style="flex:1;background:#080808;color:var(--t);border:1px solid var(--b);border-radius:9px;padding:10px">
+<option value="general">General</option><option value="news">News</option><option value="finance">Finance</option>
+</select>
+<select id="webDepth" style="flex:1;background:#080808;color:var(--t);border:1px solid var(--b);border-radius:9px;padding:10px">
+<option value="basic">Basic</option><option value="advanced">Advanced</option>
+</select>
+</div>
+<button id="saveWeb" class="action" style="margin-top:8px">Save Web Search Settings</button>
+<div id="webStatus" style="font-size:11px;color:var(--m);margin-top:8px">Web search is OFF.</div>
+</div>
+<div class="card"><h3>Generation settings</h3>
+<p>Applied to every chat message. Leave the repetition penalty at 1.0 unless a small model starts looping. Context limit 0 uses the model default; a lower value saves GPU memory.</p>
+<div class="row">
+<label style="flex:1;font-size:11px;color:var(--m)">Temperature<input id="genTemp" type="number" step="0.05" min="0" max="2" style="width:100%;background:#080808;color:var(--t);border:1px solid var(--b);border-radius:9px;padding:9px"></label>
+<label style="flex:1;font-size:11px;color:var(--m)">Top-p<input id="genTopP" type="number" step="0.05" min="0.1" max="1" style="width:100%;background:#080808;color:var(--t);border:1px solid var(--b);border-radius:9px;padding:9px"></label>
+</div>
+<div class="row" style="margin-top:8px">
+<label style="flex:1;font-size:11px;color:var(--m)">Repetition penalty<input id="genRep" type="number" step="0.05" min="1" max="2" style="width:100%;background:#080808;color:var(--t);border:1px solid var(--b);border-radius:9px;padding:9px"></label>
+<label style="flex:1;font-size:11px;color:var(--m)">Max reply tokens<input id="genMax" type="number" step="32" min="16" max="4096" style="width:100%;background:#080808;color:var(--t);border:1px solid var(--b);border-radius:9px;padding:9px"></label>
+<label style="flex:1;font-size:11px;color:var(--m)">Context limit<input id="genCtx" type="number" step="256" min="0" max="8192" style="width:100%;background:#080808;color:var(--t);border:1px solid var(--b);border-radius:9px;padding:9px"></label>
+</div>
+<button id="saveGen" class="action" style="margin-top:8px">Save generation settings</button>
+<div id="genStatus" style="font-size:11px;color:var(--m);margin-top:8px">Changes to the context limit apply the next time you load a model. Smaller models need shorter retrieved context.</div>
+</div>
+<div class="card"><h3>Model sanity test</h3>
+<p>Runs a fixed arithmetic prompt and an English prompt on the loaded model with no randomness. Use it right after loading a model to see whether the output is sensible.</p>
+<button id="runSanity" class="action">Run sanity test</button>
+<div id="sanityOut" style="font-size:12px;line-height:1.6;margin-top:8px;white-space:pre-wrap"></div>
+</div>
+<div class="card"><h3>Storage and library</h3>
+<div id="storageInfo" style="font-size:11px;line-height:1.7;color:var(--m)">Checking…</div>
+<div id="libInfo" style="font-size:11px;line-height:1.7;color:var(--m);margin-top:6px"></div>
+<div class="row" style="margin-top:8px"><button id="refreshStorage" class="action">Refresh</button><button id="clearStaged" class="action danger">Clear staged model cache</button></div>
+<p>Staged copies are rebuilt from models/ the next time you load a model, so clearing them only frees space.</p>
+</div>
+<div class="card"><h3>Offline status</h3><p>After loading a model, disable Internet and restart Chrome. Then load the cached model again. V2 records the test locally.</p><button id="offline" class="action">Mark offline test passed</button></div>
+</div></section>
+</div>
+
+<script type="module">
+/*
+ KAMA Mobile AI V4.2.3
+ Target: Chromium-based Android browsers, including Bare Browser, no Termux at runtime.
+ WebLLM is loaded from the workspace folder libs/ when web-llm-0.2.86.js is present
+ (fully offline), otherwise from the esm.run CDN. The app never blocks on the import.
+*/
+let webllm=null;
+let webllmLoading=true;
+let webllmSource="none";
+const WEBLLM_VERSION="0.2.86";
+const WEBLLM_LOCAL_FILE="web-llm-"+WEBLLM_VERSION+".js";
+let workspaceWaiters=[];
+window.kamaOnWorkspace=()=>{const w=workspaceWaiters;workspaceWaiters=[];w.forEach(f=>f())};
+function waitForWorkspace(ms){return new Promise(res=>{if(window.kamaWorkspaceRoot)return res(true);const t=setTimeout(()=>res(false),ms);workspaceWaiters.push(()=>{clearTimeout(t);res(true)})})}
+async function importLocalWebLLM(){
+  const root=window.kamaWorkspaceRoot;if(!root)return null;
+  try{
+    const libs=await root.getDirectoryHandle("libs",{create:false});
+    const fh=await libs.getFileHandle(WEBLLM_LOCAL_FILE,{create:false});
+    const file=await fh.getFile();
+    const url=URL.createObjectURL(new Blob([await file.arrayBuffer()],{type:"text/javascript"}));
+    try{return await import(url)}finally{setTimeout(()=>URL.revokeObjectURL(url),15000)}
+  }catch(e){console.warn("Local WebLLM library not usable:",e);return null}
+}
+async function bootWebLLM(){
+  await waitForWorkspace(1800);
+  let m=await importLocalWebLLM();
+  if(m){webllmSource="workspace libs/"}
+  else{
+    try{m=await import("https://esm.run/@mlc-ai/web-llm@"+WEBLLM_VERSION);webllmSource="CDN (esm.run)"}catch(e){m=null}
+  }
+  webllmLoading=false;
+  if(m){webllm=m;note("WebLLM "+WEBLLM_VERSION+" ready from "+webllmSource+".")}
+  else note("WebLLM library unavailable. Put "+WEBLLM_LOCAL_FILE+" in the workspace libs/ folder, or turn Internet on once.");
+  renderModels();diagnostics();
+}
+bootWebLLM();
+
+const $=id=>document.getElementById(id);
+let engine=null,currentModel=null,history=[];
+let activeChatIdStored=!!localStorage.getItem("kama_active_chat_id"),activeChatId=localStorage.getItem("kama_active_chat_id")||("chat-"+Date.now()),chatSessions=[];
+try{const savedSessions=JSON.parse(localStorage.getItem("kama_chat_sessions")||"[]");if(Array.isArray(savedSessions))chatSessions=savedSessions.filter(x=>x&&typeof x.id==="string"&&Array.isArray(x.messages));}catch(_){chatSessions=[];}
+localStorage.setItem("kama_active_chat_id",activeChatId);
+window.kamaRestoreActiveChatId=(id,force=false)=>{if((force||!activeChatIdStored)&&typeof id==="string"&&id){activeChatId=id;activeChatIdStored=true;localStorage.setItem("kama_active_chat_id",id);}};
+try{const legacy=JSON.parse(localStorage.getItem("kama_chat_history")||"[]").filter(x=>x.role==="user"||x.role==="assistant").slice(-80);if(legacy.length&&!chatSessions.some(x=>x.id===activeChatId)){const first=legacy.find(x=>x.role==="user"),last=legacy[legacy.length-1];chatSessions.unshift({id:activeChatId,title:String(first?.content||"Previous chat").replace(/\s+/g," ").slice(0,56),created_at:first?.created_at||new Date().toISOString(),updated_at:last.created_at||new Date().toISOString(),messages:legacy});localStorage.setItem("kama_chat_sessions",JSON.stringify(chatSessions));}}catch(_){ }
+let ctxTokens=2048;
+Object.defineProperty(window,"kamaEngine",{get:()=>engine,configurable:true});
+function numSetting(key,def){const v=parseFloat(localStorage.getItem(key));return Number.isFinite(v)?v:def}
+function genSettings(){
+  const o={temperature:numSetting("kama_temp",0.2),top_p:numSetting("kama_top_p",0.9),max_tokens:Math.max(16,Math.round(numSetting("kama_max",512)))};
+  const rp=numSetting("kama_rep",1.0);if(rp&&rp!==1)o.repetition_penalty=rp;
+  return o;
+}
+function isGemmaModel(){return /gemma/i.test(currentModel||"")}
+function estTokens(t){return Math.ceil(String(t||"").length/3.2)}
+// Keeps only strictly alternating user/assistant turns that fit the context budget.
+// Gemma has no system role, so the system prompt is merged into its first user turn.
+function buildMessages(userText,systemText){
+  const mem=String($("memoryNotes")?.value||"").trim();
+  const sys=(String(systemText!==undefined?systemText:($("systemPrompt")?.value||"")).trim()+(mem?"\n\nPERSISTENT USER MEMORY:\n"+mem:""));
+  const alt=[];
+  for(const m of history){
+    if(m.role!=="user"&&m.role!=="assistant")continue;
+    const last=alt[alt.length-1];
+    if(!alt.length){if(m.role!=="user")continue;alt.push({role:m.role,content:m.content});continue}
+    if(last.role===m.role){alt[alt.length-1]={role:m.role,content:m.content};continue}
+    alt.push({role:m.role,content:m.content});
+  }
+  while(alt.length&&alt[alt.length-1].role==="user")alt.pop();
+  const gs=genSettings();
+  const budget=Math.max(128,ctxTokens-gs.max_tokens-estTokens(sys)-estTokens(userText)-48);
+  let used=0,pairs=0;const kept=[];
+  for(let i=alt.length-1;i>=1&&pairs<6;i-=2){
+    const cost=estTokens(alt[i-1].content)+estTokens(alt[i].content);
+    if(used+cost>budget)break;
+    used+=cost;pairs++;kept.unshift(alt[i-1],alt[i]);
+  }
+  const list=[...kept,{role:"user",content:userText}];
+  if(sys){
+    if(isGemmaModel())list[0]={role:"user",content:sys+"\n\n"+list[0].content};
+    else list.unshift({role:"system",content:sys});
+  }
+  return list;
+}
+// Trims text that cannot fit the model context; returns {text,cut}.
+function fitText(text,extraTokens=0){
+  const gs=genSettings();
+  const room=Math.max(64,ctxTokens-gs.max_tokens-estTokens($("systemPrompt")?.value||"")-48-extraTokens);
+  const maxChars=Math.floor(room*3.2);
+  if(String(text).length<=maxChars)return {text:String(text),cut:false};
+  return {text:String(text).slice(0,maxChars),cut:true};
+}
+function fitEvidencePrompt(question,evidence,header="RELEVANT EVIDENCE:\n"){
+  const gs=genSettings();const mem=String($("memoryNotes")?.value||"");
+  const sys=String($("systemPrompt")?.value||"")+mem;
+  const maxChars=Math.max(256,Math.floor((ctxTokens-gs.max_tokens-estTokens(sys)-64)*3.2));
+  const tail="\n\nUSER QUESTION:\n"+String(question||"");
+  const lead=String(header||"");const room=Math.max(0,maxChars-lead.length-tail.length);
+  const ev=String(evidence||"");return {text:lead+ev.slice(0,room)+tail,cut:ev.length>room};
+}
+window.kamaFitText=fitText;
+window.kamaBuildProjectMessages=(system,userText)=>{const gem=isGemmaModel();return gem?[{role:"user",content:system+"\n\n"+userText}]:[{role:"system",content:system},{role:"user",content:userText}]};
+window.kamaGenSettings=genSettings;
+async function unloadEngine(){
+  if(!engine)return;
+  const e=engine;engine=null;currentModel=null;
+  try{await e.unload()}catch(_){}
+  const mi=$("modelIdentity");if(mi)mi.textContent="MODEL: NONE";
+}
+let generationActive=false;
+let activeAbortController=null;
+let activeStream=null;
+let workspace=null;
+let webEnabled=false;
+let tavilyKey=localStorage.getItem("kama_tavily_key")||"";
+let webTopic=localStorage.getItem("kama_web_topic")||"general";
+let webDepth=localStorage.getItem("kama_web_depth")||"advanced";
+let persistentWorkspaceLoaded=false;
+
+function setWebUI(){
+  $("webToggle").classList.toggle("on",webEnabled);
+  $("webToggle").textContent="🌐 Web";
+  $("webStatus").textContent=webEnabled
+    ? (tavilyKey?"Web search enabled.":"Web search enabled, but no Tavily key is configured.")
+    : "Web search is OFF.";
+}
+async function tavilySearch(query,signal){
+  if(!tavilyKey) throw new Error("Add a Tavily API key in SETUP first.");
+  const body={
+    query,
+    search_depth:webDepth,
+    topic:webTopic,
+    max_results:3,
+    include_answer:true,
+    include_raw_content:false
+  };
+  const r=await fetch("https://api.tavily.com/search",{
+    method:"POST",
+    headers:{
+      "Content-Type":"application/json",
+      "Authorization":"Bearer "+tavilyKey
+    },
+    body:JSON.stringify(body),
+    signal
+  });
+  if(!r.ok){
+    const t=await r.text();
+    throw new Error("Web search HTTP "+r.status+(t?" — "+t.slice(0,180):""));
+  }
+  const data=await r.json();
+  if(!data||(!Array.isArray(data.results)&&!data.answer))throw new Error("The search provider returned an empty or invalid response.");
+  return data;
+}
+function addSearchResults(data){
+  const box=document.createElement("div");
+  box.className="searchbox";
+  const answer=String(data.answer||"").trim();
+  let s="<b>🌐 Web answer</b>";
+  if(answer){
+    s+="<div style='margin-top:8px;color:#eee;line-height:1.45'>"+esc(answer)+"</div>";
+  }else{
+    s+="<div style='margin-top:8px;color:#aaa'>No synthesized answer was returned. See the sources below.</div>";
+  }
+  s+="<details style='margin-top:10px'><summary style='cursor:pointer;color:#6ea8fe'>Sources ("+
+    (data.results||[]).length+")</summary>";
+  (data.results||[]).slice(0,3).forEach((x,i)=>{
+    s+=`<div style="margin-top:9px;padding-top:7px;border-top:1px solid #333">
+      <span style="color:#8ab4f8">[${i+1}]</span>
+      <a href="${esc(x.url||"#")}" target="_blank" rel="noopener">${esc(x.title||x.url||"Source")}</a>
+      <div style="margin-top:3px;color:#999;font-size:.9em">${esc((x.content||"").slice(0,220))}${(x.content||"").length>220?"…":""}</div>
+    </div>`;
+  });
+  s+="</details>";
+  box.innerHTML=s;
+  $("chatlog").appendChild(box);
+  $("chatlog").scrollTop=$("chatlog").scrollHeight;
+}
+
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function note(s){$("notice").textContent=s}
+function view(v){document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("active",x.dataset.v===v));document.querySelectorAll(".view").forEach(x=>x.classList.toggle("active",x.id===v))}
+document.querySelectorAll(".tab").forEach(x=>x.onclick=()=>{view(x.dataset.v);if(x.dataset.v==="models"&&window.scanLocalModels)window.scanLocalModels()});
+$("refreshLocalModels").onclick=()=>window.scanLocalModels&&window.scanLocalModels();
+$("modelSearch").oninput=renderModels;
+$("showAllModels").onchange=renderModels;
+
+
+async function readLocalModelMeta(dir,folderName=""){
+  let lastError=null;
+  // Try twice. On retry, reacquire the model directory and manifest from the live
+  // workspace root instead of reusing handles retained by a previous directory scan.
+  for(let attempt=0;attempt<2;attempt++){
+    try{
+      let freshDir=dir;
+      const root=window.kamaWorkspaceRoot;
+      if(attempt===1 && root && folderName){
+        const freshModels=await root.getDirectoryHandle("models",{create:false});
+        freshDir=await freshModels.getDirectoryHandle(folderName,{create:false});
+      }
+      if(typeof freshDir.queryPermission==="function"){
+        let permission=await freshDir.queryPermission({mode:"read"});
+        if(permission!=="granted" && typeof freshDir.requestPermission==="function")permission=await freshDir.requestPermission({mode:"read"});
+        if(permission!=="granted")throw new DOMException("Read permission not granted for model folder ("+permission+")","NotAllowedError");
+      }
+      const mh=await freshDir.getFileHandle("kama-model.json",{create:false});
+      const file=await mh.getFile();
+      const raw=await file.text();
+      let meta;
+      try{meta=JSON.parse(raw)}catch(e){return {__scanError:"kama-model.json exists but JSON is invalid: "+e.message}}
+      if(!meta || typeof meta!=="object" || Array.isArray(meta))return {__scanError:"kama-model.json must contain a JSON object."};
+      const missing=[];
+      if(!String(meta.model_id||"").trim())missing.push("model_id");
+      if(!String(meta.source||"").trim())missing.push("source");
+      if(missing.length)return {__scanError:"kama-model.json is readable but missing: "+missing.join(", ")};
+      return meta;
+    }catch(e){
+      lastError=e;
+      if(e?.name==="NotFoundError")return {__scanError:"kama-model.json not found directly inside this folder."};
+      if(e?.name==="NotAllowedError" || e?.name==="SecurityError")break;
+    }
+  }
+  return {__scanError:"Cannot read kama-model.json after fresh-handle retry: "+(lastError?.name?lastError.name+" — ":"")+(lastError?.message||lastError||"Unknown file access error")};
+}
+async function getLocalModelPackage(modelId){
+  const root=window.kamaWorkspaceRoot;if(!root)return null;
+  try{
+    const modelsDir=await root.getDirectoryHandle("models",{create:false});
+    for await(const [name,h] of modelsDir.entries()){
+      if(h.kind!=="directory")continue;
+      const meta=await readLocalModelMeta(h,name);
+      if(meta && meta.model_id===modelId)return {name,dir:h,meta};
+    }
+  }catch(_){ }
+  return null;
+}
+let localScanPromise=null;
+async function scanLocalModels(){
+  if(localScanPromise)return localScanPromise;
+  localScanPromise=(async()=>{
+  const box=$("localModelList"), status=$("localModelStatus");
+  box.innerHTML="";
+  const root=window.kamaWorkspaceRoot;
+  if(!root){status.textContent="Connect the KAMA workspace to scan its models/ folder.";return;}
+  try{
+    const modelsDir=await root.getDirectoryHandle("models",{create:false});
+    const entries=[]; const seenNames=new Set();
+    for await(const [name,h] of modelsDir.entries()){
+      const key=String(name).normalize("NFKC").trim().toLocaleLowerCase();
+      if(seenNames.has(key))continue; seenNames.add(key);
+      if(h.kind==="directory" && [".env","configs","data","logs","projects","libs","models"].includes(key))continue;
+      const checked=h.kind==="directory"?await readLocalModelMeta(h,name):null;
+      const meta=checked&&!checked.__scanError?checked:null;
+      entries.push({name,kind:h.kind,meta,scanError:checked?.__scanError||null,dir:h});
+    }
+    entries.sort((a,b)=>a.name.localeCompare(b.name));
+    if(!entries.length){status.textContent="models/ is empty. Download a WebLLM package into it first.";return;}
+    const packages=entries.filter(e=>e.meta);
+    status.textContent=packages.length+" local model package(s) found in models/."+(currentModel?" Active: "+currentModel:"");
+    for(const e of entries){
+      const row=document.createElement("div");row.className="local-model";
+      const left=document.createElement("div"), name=document.createElement("div");name.className="name";name.textContent="📦 "+e.name;left.appendChild(name);
+      const meta=document.createElement("div");meta.className="meta";
+      if(e.meta){meta.textContent="WebLLM model package • stored in KAMA models/";if(currentModel===e.meta.model_id){const active=document.createElement("span");active.style.cssText="color:#72d572;font-weight:700;margin-left:6px";active.textContent="• ACTIVE";meta.appendChild(active)}}
+      else meta.textContent=e.kind==="directory"?(e.scanError||"Not a model folder (no kama-model.json)"):"File inside models/";
+      left.appendChild(meta);row.appendChild(left);
+      if(e.meta){const b=document.createElement("button");b.className="action primary";b.textContent=currentModel===e.meta.model_id?"Loaded":"Load from models/";b.disabled=currentModel===e.meta.model_id;b.onclick=()=>loadLocalPackage(e);row.appendChild(b)}
+      else if(e.kind==="directory" && e.scanError && /Cannot read kama-model\.json/i.test(e.scanError)){
+        const b=document.createElement("button");b.className="action";b.textContent="Recreate JSON";b.title="Rebuild the manifest from files currently in this model folder";b.onclick=()=>recreateLocalManifest(e.name);row.appendChild(b);
+      }
+      box.appendChild(row);
+    }
+  }catch(e){status.textContent="models/ folder unavailable: "+(e?.name?e.name+": ":"")+(e?.message||e)}
+  })();
+  try{return await localScanPromise}finally{localScanPromise=null}
+}
+window.scanLocalModels=scanLocalModels;
+
+// Rebuild a manifest only when an existing manifest cannot be read. The candidate is
+// written and verified under a temporary name before the unreadable manifest is removed.
+async function recreateLocalManifest(folderName){
+  const root=window.kamaWorkspaceRoot;
+  if(!root){note("Connect the KAMA workspace first.");return;}
+  if(!confirm("Recreate kama-model.json for "+folderName+" from the files in this folder?\n\nIf the existing JSON cannot be read, the browser cannot preserve its original contents. Continue only for this model folder."))return;
+  let modelsDir,dir;
+  try{
+    modelsDir=await root.getDirectoryHandle("models",{create:false});
+    dir=await modelsDir.getDirectoryHandle(folderName,{create:false});
+    if(typeof dir.queryPermission==="function"){
+      let permission=await dir.queryPermission({mode:"readwrite"});
+      if(permission!=="granted" && typeof dir.requestPermission==="function")permission=await dir.requestPermission({mode:"readwrite"});
+      if(permission!=="granted")throw new Error("Read/write permission was not granted for this model folder.");
+    }
+    const files=[]; let bytes=0; let wasmName=null;
+    async function walk(d,prefix=""){
+      for await(const [name,h] of d.entries()){
+        const rel=prefix?prefix+"/"+name:name;
+        if(h.kind==="directory"){await walk(h,rel);continue;}
+        if(name==="kama-model.json" || name==="kama-model.json.new" || name==="kama-model.json-1" || name.endsWith(".part"))continue;
+        const f=await h.getFile();
+        if(name.toLowerCase().endsWith(".wasm")){wasmName=wasmName||name;continue;}
+        files.push(rel);bytes+=f.size;
+      }
+    }
+    await walk(dir);
+    if(!files.includes("mlc-chat-config.json"))throw new Error("mlc-chat-config.json is missing; this does not look like a complete WebLLM model package.");
+    if(!files.some(x=>/^params_shard_\d+\.bin$/.test(x)) && !files.some(x=>/\.(safetensors|bin)$/.test(x)))throw new Error("No model weight files were found. Manifest was not changed.");
+    const modelId=folderName;
+    const known=getPrebuiltRecord(modelId)||{};
+    const meta={model_id:modelId,source:known.model||("https://huggingface.co/mlc-ai/"+modelId),model_lib:known.model_lib||wasmName,downloaded_at:new Date().toISOString(),bytes,files};
+    const json=JSON.stringify(meta,null,2)+"\n";
+    // Preserve the old manifest when the browser can read it. The File System Access API
+    // does not provide rename(), so a readable copy is saved as kama-model.json-1.
+    let oldReadable=false;
+    try{
+      const oldHandle=await dir.getFileHandle("kama-model.json",{create:false});
+      const oldText=await (await oldHandle.getFile()).text();
+      const backup=await dir.getFileHandle("kama-model.json-1",{create:true});
+      const bw=await backup.createWritable();await bw.write(oldText);await bw.close();oldReadable=true;
+    }catch(_){ /* old file is not readable; do not pretend its contents were backed up */ }
+    const staged=await dir.getFileHandle("kama-model.json.new",{create:true});
+    const sw=await staged.createWritable();await sw.write(json);await sw.close();
+    JSON.parse(await (await staged.getFile()).text());
+    try{await dir.removeEntry("kama-model.json");}catch(e){if(e?.name!=="NotFoundError")throw e;}
+    const fresh=await dir.getFileHandle("kama-model.json",{create:true});
+    const fw=await fresh.createWritable();await fw.write(json);await fw.close();
+    JSON.parse(await (await fresh.getFile()).text());
+    try{await dir.removeEntry("kama-model.json.new");}catch(_){}
+    note("Manifest recreated for "+folderName+". "+(oldReadable?"Previous JSON saved as kama-model.json-1.":"Previous unreadable JSON could not be backed up by the browser; it was replaced."));
+    await scanLocalModels();
+  }catch(e){note("Manifest recreation failed; existing manifest was not intentionally changed: "+(e?.name?e.name+" — ":"")+(e?.message||e));}
+}
+window.recreateLocalManifest=recreateLocalManifest;
+function modelList(){
+ try{
+  const a=webllm?.prebuiltAppConfig?.model_list;
+  if(Array.isArray(a)&&a.length){
+   const rows=a.map(x=>({id:x.model_id||x.id,name:x.model_id||x.id,meta:x.vram_required_MB?x.vram_required_MB+" MB GPU memory":"MLC/WebLLM",model:x.model||null,model_lib:x.model_lib||null,overrides:x.overrides||{},required_features:x.required_features||undefined}));
+   // Put supported compact models first; never fabricate records for models absent from this runtime.
+   const rank=id=>/Llama-3\.2-1B-Instruct/i.test(id)?0:/Qwen2\.5-1\.5B-Instruct/i.test(id)?1:/Qwen2\.5-0\.5B-Instruct/i.test(id)?2:/Gemma-2-2B|gemma-2b/i.test(id)?3:/Llama-3\.2-3B-Instruct/i.test(id)?4:10;
+   return rows.sort((x,y)=>rank(x.id)-rank(y.id)||x.id.localeCompare(y.id));
+  }
+ }catch(e){}
+ return [{id:"Llama-3.2-1B-Instruct-q4f16_1-MLC",name:"Llama 3.2 1B",meta:"MLC/WebLLM supported model list unavailable",model:"https://huggingface.co/mlc-ai/Llama-3.2-1B-Instruct-q4f16_1-MLC",model_lib:null}];
+}
+function renderModels(){
+ const all=modelList();
+ const query=String($("modelSearch")?.value||"").trim().toLowerCase();
+ const showAll=!!$("showAllModels")?.checked;
+ // Keep the default list short and practical. Only filter actual entries returned by this runtime.
+ const compact=/Llama-3\.2-(1B|3B)-Instruct|Qwen2\.?5.*1\.?5B|Qwen3.*1\.?7B|SmolLM2.*1\.?7B|Phi-3\.5-mini|gemma-2-2b|gemma-2b/i;
+ const filtered=all.filter(m=>(showAll||compact.test(m.id||m.name||"")) && (!query||String(m.id+" "+m.name).toLowerCase().includes(query)));
+ const status=$("modelFilterStatus");
+ if(status) status.textContent=filtered.length+" model(s) shown out of "+all.length+" runtime entries."+(showAll?" Full catalogue enabled.":" Compact models only; tick Show full WebLLM catalogue to expand.");
+ $("modelList").innerHTML="";
+ if(!filtered.length){$("modelList").innerHTML='<div class="card"><p>No models match this filter. Try a shorter search or enable the full catalogue.</p></div>';return;}
+ filtered.forEach(async m=>{
+  const c=document.createElement("div");c.className="card model";
+  const info=document.createElement("div");
+  info.innerHTML='<div class="model-name">'+esc(m.name)+'</div><div class="model-meta">'+esc(m.meta||"")+'</div>'+(currentModel===m.id?'<div class="model-source">● ACTIVE MODEL</div>':"");
+  const actions=document.createElement("div");actions.className="row";actions.style.justifyContent="flex-end";
+  const dl=document.createElement("button");dl.className="action";dl.textContent="⬇ models/";dl.title="Download the WebLLM MLC package into the KAMA models folder";dl.disabled=!window.kamaWorkspaceRoot;dl.onclick=()=>downloadWebLLMPackage(m);
+  const b=document.createElement("button");b.className="action primary";b.textContent=currentModel===m.id?"Loaded":"Load";b.disabled=currentModel===m.id;b.onclick=async()=>{
+    const local=await getLocalModelPackage(m.id);
+    if(local) await loadLocalPackage(local); else await load(m);
+  };
+  actions.append(dl,b);c.append(info,actions);$("modelList").appendChild(c);
+ });
+}
+async function cachePutFile(cache,url,file){
+  // Skip files already staged unchanged (same size and modified time).
+  try{
+    const hit=await cache.match(url);
+    if(hit){
+      const same=hit.headers.get("x-kama-size")===String(file.size)&&hit.headers.get("x-kama-mtime")===String(file.lastModified);
+      try{hit.body&&hit.body.cancel()}catch(_){}
+      if(same)return "skipped";
+    }
+  }catch(_){}
+  const headers=new Headers();
+  headers.set("content-type",file.type||"application/octet-stream");
+  headers.set("x-kama-size",String(file.size));
+  headers.set("x-kama-mtime",String(file.lastModified));
+  const key=String(url);
+  try{
+    await cache.put(key,new Response(file,{status:200,headers}));
+    return "staged";
+  }catch(firstError){
+    const fallbackLimit=256*1024*1024;
+    if(file.size>fallbackLimit){
+      throw new Error("Cache staging failed for "+key.split("/").pop()+" ("+file.size+" bytes). Android Chrome rejected the low-memory File path and the file exceeds the safe in-memory retry limit. Original error: "+(firstError?.name?firstError.name+" — ":"")+(firstError?.message||firstError));
+    }
+    try{
+      const bytes=await file.arrayBuffer();
+      await cache.put(key,new Response(bytes,{status:200,headers}));
+      return "staged";
+    }catch(retryError){
+      throw new Error("Cache staging failed for "+key.split("/").pop()+" ("+file.size+" bytes). File-backed attempt: "+(firstError?.name?firstError.name+" — ":"")+(firstError?.message||firstError)+"; byte-buffer retry: "+(retryError?.name?retryError.name+" — ":"")+(retryError?.message||retryError));
+    }
+  }
+}
+// Same normalisation WebLLM applies to ModelRecord.model, so staged keys match its lookups exactly.
+function webllmModelBase(model){
+  let u=String(model||"");
+  u+=u.endsWith("/")?"":"/";
+  if(!/.+\/resolve\/.+\//.test(u))u+="resolve/main/";
+  return new URL(u).href;
+}
+function webllmFileUrl(base,path){return new URL(path,base).href}
+function isHttpUrl(u){return /^https?:\/\//i.test(String(u||""))}
+// Wasm cache key: WebLLM looks up model_lib verbatim. Prefer its own record (matches the runtime
+// version), then a full URL from the manifest, then a synthetic URL for bare file names.
+function resolveLibUrl(base,manifestLib,wasmName){
+  if(isHttpUrl(base?.model_lib))return base.model_lib;
+  if(isHttpUrl(manifestLib)&&!/localhost/i.test(manifestLib))return manifestLib;
+  return "https://kama.invalid/lib/"+encodeURIComponent(wasmName||"model.wasm");
+}
+async function findWasmHandle(dir,preferredName){
+  if(preferredName){try{return await dir.getFileHandle(preferredName,{create:false})}catch(_){}}
+  for await(const [name,h] of dir.entries()){if(h.kind==="file"&&/\.wasm$/i.test(name))return h}
+  return null;
+}
+async function primeLocalPackage(pkg,record,manifestLib){
+  if(!window.caches)throw new Error("Chrome Cache API is unavailable; local model staging cannot start.");
+  if(!record?.model)throw new Error("Local package has no source model URL.");
+  if(!record?.model_lib)throw new Error("Local package has no model library URL.");
+  if(!pkg?.dir||pkg.dir.kind!=="directory")throw new Error("Local model directory handle is unavailable. Refresh Local Models and try again.");
+  const modelCache=await caches.open("webllm/model");
+  const configCache=await caches.open("webllm/config");
+  const wasmCache=await caches.open("webllm/wasm");
+  const files=Array.isArray(pkg.meta.files)?pkg.meta.files:[];
+  if(!files.length)throw new Error("kama-model.json contains no model file list.");
+  const base=webllmModelBase(record.model);
+  const expected=[];
+  let count=0,total=0,skipped=0;
+  for(const path of files){
+    const parts=String(path).split("/").filter(Boolean);
+    if(!parts.length)continue;
+    if(/\.wasm$/i.test(parts[parts.length-1])||parts[parts.length-1]==="kama-model.json"||/^README/i.test(parts[parts.length-1]))continue;
+    let dir=pkg.dir;
+    for(let i=0;i<parts.length-1;i++)dir=await dir.getDirectoryHandle(parts[i],{create:false});
+    const fh=await dir.getFileHandle(parts[parts.length-1],{create:false});
+    const file=await fh.getFile();
+    const url=webllmFileUrl(base,parts.join("/"));
+    const cache=parts[parts.length-1]==="mlc-chat-config.json"?configCache:modelCache;
+    const r=await cachePutFile(cache,url,file);
+    if(r==="skipped")skipped++;
+    expected.push([cache,url]);
+    count++;total+=file.size;
+    note("Staging local model "+count+"/"+files.length+" — "+(total/1024/1024).toFixed(1)+" MB"+(skipped?" ("+skipped+" already staged)":""));
+  }
+  const preferred=String(manifestLib||"").split("/").pop();
+  const wasmHandle=await findWasmHandle(pkg.dir,preferred);
+  if(!wasmHandle)throw new Error("No .wasm library file was found in the model folder.");
+  const wasmFile=await wasmHandle.getFile();
+  await cachePutFile(wasmCache,record.model_lib,wasmFile);
+  expected.push([wasmCache,record.model_lib]);
+  // Verify every key WebLLM will ask for is present so nothing is silently downloaded.
+  let missing=0;
+  for(const [cache,url] of expected){const hit=await cache.match(url);if(hit){try{hit.body&&hit.body.cancel()}catch(_){}}else missing++}
+  if(missing)throw new Error(missing+" staged file(s) are not in the browser cache after staging. Free some storage and try again.");
+  note("Local package staged and verified ("+expected.length+" files). Starting WebGPU inference…");
+  return {base,expectedCount:expected.length};
+}
+// After loading, report any cache entry under this model's URL that did not come from the local folder.
+async function countNetworkFiles(base){
+  let n=0;
+  try{
+    for(const name of ["webllm/model","webllm/config"]){
+      const c=await caches.open(name);
+      for(const req of await c.keys()){
+        if(!req.url.startsWith(base))continue;
+        const r=await c.match(req);
+        const local=r&&r.headers.get("x-kama-size");
+        try{r&&r.body&&r.body.cancel()}catch(_){}
+        if(!local)n++;
+      }
+    }
+  }catch(_){}
+  return n;
+}
+async function storageReport(){
+  try{
+    const e=await navigator.storage.estimate();
+    const mb=x=>(x/1024/1024).toFixed(0)+" MB";
+    return "Browser storage used: "+mb(e.usage||0)+" of "+mb(e.quota||0);
+  }catch(_){return "Storage usage unavailable."}
+}
+function getPrebuiltRecord(id){
+  try{return webllm?.prebuiltAppConfig?.model_list?.find(x=>x.model_id===id)||null}catch(_){return null}
+}
+async function readChatConfig(dir){
+  try{const fh=await dir.getFileHandle("mlc-chat-config.json",{create:false});return JSON.parse(await (await fh.getFile()).text())}catch(_){return null}
+}
+function ctxOverrideSetting(){const v=Math.round(numSetting("kama_ctx",0));return v>=256?v:0}
+async function loadLocalPackage(pkg){
+  if(webllmLoading){note("WebLLM is still loading. Please wait a few seconds.");return}
+  if(!webllm){note("WebLLM library is unavailable. Put "+WEBLLM_LOCAL_FILE+" in the workspace libs/ folder, or turn Internet on once.");return}
+  if(!navigator.gpu){note("WebGPU is not available in this Chrome environment.");return}
+  const base=getPrebuiltRecord(pkg.meta.model_id)||{};
+  const cfg=await readChatConfig(pkg.dir);
+  const wasmGuess=String(pkg.meta.model_lib||base.model_lib||"").split("/").pop();
+  const record={...base,model:pkg.meta.source||base.model,model_id:pkg.meta.model_id};
+  record.model_lib=resolveLibUrl(base,pkg.meta.model_lib,wasmGuess);
+  if(!record.model){note("No compatible WebLLM model record was found for "+pkg.meta.model_id);return}
+  const overrides={...(base.overrides||{})};
+  const csMatch=/_cs(\d+)k/i.exec(wasmGuess||"");
+  if(csMatch&&cfg?.prefill_chunk_size&&cfg.prefill_chunk_size>Number(csMatch[1])*1024)overrides.prefill_chunk_size=Number(csMatch[1])*1024;
+  const userCtx=ctxOverrideSetting();
+  if(userCtx)overrides.context_window_size=userCtx;
+  record.overrides=overrides;
+  ctxTokens=overrides.context_window_size||cfg?.context_window_size||2048;
+  note("Reading physical model from KAMA/models/…");
+  document.querySelectorAll("#modelList button,#localModelList button").forEach(b=>b.disabled=true);
+  try{
+    await unloadEngine();
+    const staged=await primeLocalPackage(pkg,record,pkg.meta.model_lib);
+    const appConfig={model_list:[record],cacheBackend:"cache"};
+    engine=await webllm.CreateMLCEngine(pkg.meta.model_id,{appConfig,initProgressCallback:p=>note(p.text||"Loading local model…")});
+    currentModel=pkg.meta.model_id;
+    $("modelIdentity").textContent="MODEL: "+currentModel;
+    history=[{role:"system",content:$("systemPrompt").value},...(JSON.parse(localStorage.getItem("kama_chat_history")||"[]").filter(x=>x.role==="user"||x.role==="assistant"))];
+    $("status").textContent="● LOCAL MODEL READY";$("status").className="ok";
+    const net=await countNetworkFiles(staged.base);
+    note(pkg.meta.model_id+" ready. "+(net?net+" file(s) were downloaded from the network instead of models/.":"All files came from KAMA/models/.")+" Context "+ctxTokens+" tokens.");
+    $("prompt").disabled=false;$("send").disabled=false;setGenerationUI(false);
+    renderSavedHistory();
+    view("chat");renderModels();scanLocalModels();
+  }catch(e){
+    engine=null;currentModel=null;$("modelIdentity").textContent="MODEL: NONE";note("Local model load failed: "+(e?.message||e));renderModels();scanLocalModels();
+  }finally{document.querySelectorAll("#modelList button,#localModelList button").forEach(b=>b.disabled=false)}
+}
+async function downloadWebLLMPackage(m){
+ const root=window.kamaWorkspaceRoot;
+ if(!root){note("Connect the KAMA workspace first.");view("files");return;}
+ if(!m?.model){note("This WebLLM model has no downloadable model URL in its configuration.");return;}
+ const btns=[...document.querySelectorAll('#modelList button')];btns.forEach(b=>b.disabled=true);
+ try{
+   const modelDirName=m.id.replace(/[^a-zA-Z0-9._-]+/g,"_");
+   const modelsDir=await root.getDirectoryHandle("models",{create:true});
+   const outDir=await modelsDir.getDirectoryHandle(modelDirName,{create:true});
+   const base=m.model.replace(/\/$/,"");
+   const repoPath=(new URL(base)).pathname.replace(/^\//,"").replace(/\/$/,"");
+   const api="https://huggingface.co/api/models/"+repoPath+"/tree/main?recursive=true";
+   note("Reading model file list for "+m.id+"…");
+   const rr=await fetch(api);
+   if(!rr.ok)throw new Error("Model file list HTTP "+rr.status);
+   const tree=await rr.json();
+   const files=(Array.isArray(tree)?tree:[]).filter(x=>x.type==="file" && !/^\.gitattributes$/.test(x.path));
+   if(!files.length)throw new Error("No model files found.");
+   let total=0,done=0;
+   for(const f of files){
+     const url=base+"/resolve/main/"+f.path.split("/").map(encodeURIComponent).join("/");
+     note("Downloading "+f.path+" ("+(done+1)+"/"+files.length+")…");
+     const r=await fetch(url);if(!r.ok)throw new Error("Download failed for "+f.path+" HTTP "+r.status);
+     let target=outDir;const parts=f.path.split("/");
+     for(let i=0;i<parts.length-1;i++)target=await target.getDirectoryHandle(parts[i],{create:true});
+     const wh=await target.getFileHandle(parts.at(-1),{create:true});
+     const w=await wh.createWritable();
+     let fileBytes=0;
+     if(r.body){
+       const reader=r.body.getReader();
+       while(true){const {done:finished,value}=await reader.read();if(finished)break;await w.write(value);fileBytes+=value.byteLength;total+=value.byteLength;note("Downloading "+f.path+" — "+(total/1024/1024).toFixed(1)+" MB");}
+     }else{const blob=await r.blob();await w.write(blob);fileBytes=blob.size;total+=fileBytes;}
+     await w.close();done++;
+   }
+   if(m.model_lib){
+     note("Downloading WebGPU model library…");
+     const r=await fetch(m.model_lib);if(!r.ok)throw new Error("Model library HTTP "+r.status);
+     const wh=await outDir.getFileHandle(m.model_lib.split("/").pop()||"model_lib.wasm",{create:true});
+     const w=await wh.createWritable();
+     if(r.body){const reader=r.body.getReader();while(true){const {done:finished,value}=await reader.read();if(finished)break;await w.write(value);total+=value.byteLength;}}else{const blob=await r.blob();await w.write(blob);total+=blob.size;}
+     await w.close();
+   }
+   const meta={model_id:m.id,source:m.model,model_lib:m.model_lib||null,downloaded_at:new Date().toISOString(),bytes:total,files:files.map(x=>x.path)};
+   const mh=await outDir.getFileHandle("kama-model.json",{create:true});const mw=await mh.createWritable();await mw.write(JSON.stringify(meta,null,2));await mw.close();
+   note(m.id+" downloaded to models/. "+(total/1024/1024).toFixed(1)+" MB");
+   await scanLocalModels();
+ }catch(e){note("Model download failed: "+(e?.message||e));}
+ finally{btns.forEach(b=>b.disabled=false);renderModels();}
+}
+async function load(m){
+ if(webllmLoading){note("WebLLM is still loading. Please wait a few seconds.");return}
+ if(!webllm){note("WebLLM library is unavailable. Put "+WEBLLM_LOCAL_FILE+" in the workspace libs/ folder, or turn Internet on once.");return}
+ if(!navigator.gpu){note("WebGPU is not available in this Chrome environment.");return}
+ const local=await getLocalModelPackage(m.id);
+ if(local){await loadLocalPackage(local);return;}
+ note("Loading "+m.name+" from WebLLM…");
+ document.querySelectorAll("#modelList button").forEach(b=>b.disabled=true);
+ try{
+  const base0=getPrebuiltRecord(m.id)||m;
+  const userCtx=ctxOverrideSetting();
+  const base=userCtx?{...base0,overrides:{...(base0.overrides||{}),context_window_size:userCtx}}:base0;
+  ctxTokens=base.overrides?.context_window_size||2048;
+  await unloadEngine();
+  const appConfig={model_list:[base],cacheBackend:"cache"};
+  engine=await webllm.CreateMLCEngine(m.id,{appConfig,initProgressCallback:p=>note(p.text||"Loading model…")});
+  currentModel=m.id;
+  $("modelIdentity").textContent="MODEL: "+m.id;
+  history=[{role:"system",content:$("systemPrompt").value},...(JSON.parse(localStorage.getItem("kama_chat_history")||"[]").filter(x=>x.role==="user"||x.role==="assistant"))];
+  $("status").textContent="● LOCAL MODEL READY";$("status").className="ok";
+  note(m.name+" ready. Inference is local.");
+  $("prompt").disabled=false;$("send").disabled=false;setGenerationUI(false);
+  renderSavedHistory();
+  view("chat");renderModels();scanLocalModels();
+ }catch(e){
+  engine=null;currentModel=null;$("modelIdentity").textContent="MODEL: NONE";note("Load failed: "+(e?.message||e));renderModels();scanLocalModels();
+ }finally{document.querySelectorAll("#modelList button").forEach(b=>b.disabled=false)}
+}
+function chatTimeLabel(timestamp){const dt=timestamp?new Date(timestamp):new Date();return Number.isNaN(dt.getTime())?"Saved earlier":new Intl.DateTimeFormat(undefined,{dateStyle:"medium",timeStyle:"short"}).format(dt);}
+function add(role,text,timestamp){const d=document.createElement("div");d.className="msg "+role;d.textContent=text;if(role==="user"||role==="bot")d.dataset.time=timestamp===null?"Saved earlier":chatTimeLabel(timestamp);$("chatlog").appendChild(d);$("chatlog").scrollTop=$("chatlog").scrollHeight;return d}
+function recordTurn(userText,assistantText,userTimestamp){history.push({role:"user",content:userText,created_at:userTimestamp||new Date().toISOString()},{role:"assistant",content:assistantText,created_at:new Date().toISOString()});const system=history.find(x=>x.role==="system");history=[...(system?[system]:[]),...history.filter(x=>x.role==="user"||x.role==="assistant").slice(-80)];}
+async function streamChatResponse(stream,element){
+ let response="",frame=0;
+ const flush=()=>{frame=0;const log=$("chatlog"),stickToBottom=log.scrollHeight-log.scrollTop-log.clientHeight<120;element.textContent=response;if(stickToBottom)log.scrollTop=log.scrollHeight;};
+ const iterator=stream?.[Symbol.asyncIterator]?.();
+ if(iterator){
+  while(generationActive){
+   const item=await iterator.next();if(item.done)break;
+   const choice=item.value?.choices?.[0]||{};if(!generationActive)break;
+   response+=choice.delta?.content||"";if(!frame)frame=requestAnimationFrame(flush);
+   if(choice.finish_reason){try{const closing=iterator.return?.();if(closing&&typeof closing.catch==="function")closing.catch(()=>{});}catch(_){}break;}
+  }
+ }else{
+  for await(const ch of stream){if(!generationActive)break;const choice=ch.choices?.[0]||{};response+=choice.delta?.content||"";if(!frame)frame=requestAnimationFrame(flush);if(choice.finish_reason)break;}
+ }
+ if(frame){cancelAnimationFrame(frame);frame=0;}
+ flush();element.dataset.time=chatTimeLabel(Date.now());return response;
+}
+function saveSessionSnapshot(){
+ const messages=history.filter(x=>x.role==="user"||x.role==="assistant").slice(-80).map(x=>({...x,created_at:x.created_at||new Date().toISOString()}));
+ if(!messages.length)chatSessions=chatSessions.filter(x=>x.id!==activeChatId);
+ else{
+  const first=messages.find(x=>x.role==="user"),last=messages[messages.length-1],previous=chatSessions.find(x=>x.id===activeChatId);
+  const title=String(first?.content||"New chat").replace(/\s+/g," ").trim().slice(0,56)||"New chat";
+  const created_at=previous?.created_at||first?.created_at||new Date().toISOString();
+  const archive_file=previous?.archive_file||chatArchiveFilename(activeChatId,created_at);
+  const session={id:activeChatId,title,created_at,updated_at:last.created_at||new Date().toISOString(),archive_file,messages};
+  chatSessions=[session,...chatSessions.filter(x=>x.id!==activeChatId)].sort((a,b)=>String(b.updated_at||"").localeCompare(String(a.updated_at||"")));
+ }
+ try{localStorage.setItem("kama_chat_sessions",JSON.stringify(chatSessions));}catch(e){console.warn("Chat session list save failed",e);}
+ renderChatSessions();
+}
+function chatArchiveFilename(id,createdAt){const d=new Date(createdAt||Date.now()),day=Number.isNaN(d.getTime())?new Date().toISOString().slice(0,10):d.toISOString().slice(0,10);return day+"_"+String(id||"chat").replace(/[^a-zA-Z0-9_-]/g,"_")+".json";}
+function renderChatSessions(){
+ const box=$("historyList");if(!box)return;box.innerHTML="";
+ if(!chatSessions.length){const empty=document.createElement("div");empty.className="sys";empty.textContent="Your saved chats will appear here.";box.appendChild(empty);return;}
+ for(const s of chatSessions){
+  const b=document.createElement("button");b.type="button";b.className="history-item"+(s.id===activeChatId?" active":"");
+  const title=document.createElement("span");title.className="history-item-title";title.textContent=s.title||"Saved chat";
+  const preview=document.createElement("span");preview.className="history-item-preview";const last=[...(s.messages||[])].reverse().find(x=>x.role==="assistant"||x.role==="user");preview.textContent=String(last?.content||"No messages").replace(/\s+/g," ");
+  const time=document.createElement("span");time.className="history-item-time";time.textContent=s.updated_at?chatTimeLabel(s.updated_at):"Saved";
+  b.append(title,preview,time);b.onclick=()=>openSavedChat(s.id);box.appendChild(b);
+ }
+}
+window.kamaMergeArchivedSessions=(incoming)=>{
+ if(!Array.isArray(incoming))return;
+ const byId=new Map(chatSessions.map(x=>[x.id,x]));
+ for(const item of incoming){if(!item||typeof item.id!=="string"||!Array.isArray(item.messages))continue;const old=byId.get(item.id);if(!old||String(item.updated_at||"")>=String(old.updated_at||""))byId.set(item.id,item);}
+ chatSessions=[...byId.values()].sort((a,b)=>String(b.updated_at||"").localeCompare(String(a.updated_at||"")));
+ try{localStorage.setItem("kama_chat_sessions",JSON.stringify(chatSessions));}catch(e){console.warn("Browser-storage archive index is full; workspace archive remains available.",e);}
+ renderChatSessions();
+};
+function setHistoryDrawer(open){const panel=$("historyBackdrop");panel?.classList.toggle("open",!!open);panel?.setAttribute("aria-hidden",open?"false":"true");if(open)renderChatSessions();}
+function openSavedChat(id){
+ if(generationActive){note("Wait for the current reply before switching chats.");return;}
+ if(id===activeChatId){setHistoryDrawer(false);return;}
+ saveSessionSnapshot();void persistChatHistory();const selected=chatSessions.find(x=>x.id===id);if(!selected)return;
+ activeChatId=selected.id;activeChatIdStored=true;localStorage.setItem("kama_active_chat_id",activeChatId);
+ history=[{role:"system",content:$("systemPrompt").value},...(selected.messages||[]).filter(x=>x.role==="user"||x.role==="assistant").slice(-80)];
+ localStorage.setItem("kama_chat_history",JSON.stringify(history.filter(x=>x.role==="user"||x.role==="assistant")));
+ renderSavedHistory();setHistoryDrawer(false);void persistChatHistory();
+}
+function startNewChat(){
+ if(generationActive){note("Wait for the current reply before starting a new chat.");return;}
+ saveSessionSnapshot();void persistChatHistory();activeChatId="chat-"+Date.now().toString(36)+"-"+Math.random().toString(36).slice(2,7);activeChatIdStored=true;localStorage.setItem("kama_active_chat_id",activeChatId);
+ history=[{role:"system",content:$("systemPrompt").value}];localStorage.setItem("kama_chat_history","[]");renderSavedHistory();setHistoryDrawer(false);void persistChatHistory();
+}
+function renderSavedHistory(){const log=$("chatlog");log.innerHTML="";const rows=history.filter(x=>x.role==="user"||x.role==="assistant").slice(-80);if(!rows.length){add("sys","Model loaded locally. Start chatting.");}else for(const x of rows)add(x.role==="user"?"user":"bot",x.content,x.created_at||null);saveSessionSnapshot();updateHistoryStatus();}
+function updateHistoryStatus(){const el=$("historyStatus");if(el){const n=Math.min(80,history.filter(x=>x.role==="user"||x.role==="assistant").length);el.textContent=n?"Chat history • last "+n+" messages saved on this device":"Chat history saves automatically on this device.";}}
+let workspaceChatWriteQueue=Promise.resolve(),workspaceArchiveMigrationNeeded=true,workspaceChatRoot=null;
+async function persistChatHistory(){
+ const messages=history.filter(x=>x.role==="user"||x.role==="assistant").slice(-80).map(x=>({...x,created_at:x.created_at||new Date().toISOString()}));
+ try{localStorage.setItem("kama_chat_history",JSON.stringify(messages));}catch(e){console.warn("Browser-storage active chat save failed",e);}
+ saveSessionSnapshot();const activeId=activeChatId,session=chatSessions.find(x=>x.id===activeId)||null;
+ const index={version:1,updated_at:new Date().toISOString(),active_chat_id:activeId,sessions:chatSessions.map(x=>({id:x.id,title:x.title,created_at:x.created_at,updated_at:x.updated_at,archive_file:x.archive_file}))};
+ const root=window.kamaWorkspaceRoot;if(root&&root!==workspaceChatRoot){workspaceChatRoot=root;workspaceArchiveMigrationNeeded=true;}const archiveAll=workspaceArchiveMigrationNeeded;
+ if(root){if(archiveAll)workspaceArchiveMigrationNeeded=false;workspaceChatWriteQueue=workspaceChatWriteQueue.catch(()=>{}).then(async()=>{
+  const data=await root.getDirectoryHandle("data",{create:true});
+  async function writeJSON(dir,name,value){const fh=await dir.getFileHandle(name,{create:true}),w=await fh.createWritable();await w.write(JSON.stringify(value,null,2));await w.close();}
+  const archiveDir=await data.getDirectoryHandle("chat_history",{create:true});
+  const toArchive=archiveAll?chatSessions.filter(x=>Array.isArray(x.messages)&&x.messages.length):session&&messages.length?[{...session,messages}]:[];
+  for(const item of toArchive)await writeJSON(archiveDir,item.archive_file||chatArchiveFilename(item.id,item.created_at),item);
+  await writeJSON(data,"chat_history.json",{conversation_id:activeId,updated_at:new Date().toISOString(),messages});
+  await writeJSON(data,"chat_sessions.json",index);
+ }).catch(e=>{if(archiveAll)workspaceArchiveMigrationNeeded=true;console.warn("Workspace chat archive save failed; browser copy was retained.",e);});}
+ updateHistoryStatus();
+}
+let requestMessages=[];
+function answerLocalTimeQuestion(q){
+ const s=String(q||"").toLowerCase();
+ if(!/\b(time|clock)\b/.test(s)||!/\b(current|present|right now|now|today)\b/.test(s))return null;
+ const zones=[
+  [/\b(japan|tokyo|osaka|kyoto)\b/,"Asia/Tokyo","Japan Standard Time"],
+  [/\b(india|bengaluru|bangalore|mumbai|delhi|kolkata)\b/,"Asia/Kolkata","India Standard Time"],
+  [/\b(singapore)\b/,"Asia/Singapore","Singapore Time"],
+  [/\b(london|uk|united kingdom)\b/,"Europe/London","UK local time"],
+  [/\b(new york|usa|united states|washington dc)\b/,"America/New_York","US Eastern Time"],
+  [/\b(dubai|uae)\b/,"Asia/Dubai","Gulf Standard Time"],
+  [/\b(sydney|australia)\b/,"Australia/Sydney","Australian Eastern Time"]
+ ];
+ const match=zones.find(x=>x[0].test(s));if(!match)return null;
+ const now=new Date();try{
+  const date=new Intl.DateTimeFormat("en-IN",{timeZone:match[1],weekday:"long",year:"numeric",month:"long",day:"numeric"}).format(now);
+  const time=new Intl.DateTimeFormat("en-IN",{timeZone:match[1],hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:true,timeZoneName:"short"}).format(now);
+  return "Current local time: "+time+"\nDate: "+date+"\nTime zone: "+match[2]+" ("+match[1]+").\nSource: device clock formatted with the IANA time-zone database; no web search required.";
+ }catch(_){return null;}
+}
+function answerSimpleMathQuestion(question){
+ let s=String(question||"").trim();if(!s||s.length>160)return null;
+ s=s.replace(/^(?:how\s+much\s+is|what\s+is|what's|calculate|compute|solve)\s+/i,"").replace(/[?=]+\s*$/g,"").trim();
+ s=s.replace(/×/g,"*").replace(/÷/g,"/").replace(/[−–]/g,"-").replace(/\bmultiplied\s+by\b|\btimes\b/gi,"*").replace(/\bdivided\s+by\b|\bover\b/gi,"/").replace(/\bplus\b/gi,"+").replace(/\bminus\b/gi,"-").trim();
+ if(!s||!/^[\d\s.+\-*/()%]+$/.test(s))return null;
+ const tokens=s.match(/\d+(?:\.\d*)?|\.\d+|[()+\-*/%]/g)||[];
+ if(tokens.join("")!==s.replace(/\s+/g,"")||tokens.length>100)return null;
+ let i=0,depth=0;
+ function primary(){const t=tokens[i++];if(t==="("){if(++depth>20)throw Error();const v=expression();if(tokens[i++]!==")")throw Error();depth--;return v;}if(t===undefined||!/^\d/.test(t)&&!/^\.\d/.test(t))throw Error();const n=Number(t);if(!Number.isFinite(n))throw Error();return n;}
+ function unary(){if(tokens[i]==="+"){i++;return unary();}if(tokens[i]==="-"){i++;return -unary();}return primary();}
+ function term(){let v=unary();while(["*","/","%"].includes(tokens[i])){const op=tokens[i++],r=unary();if((op==="/"||op==="%")&&r===0)throw Error();v=op==="*"?v*r:op==="/"?v/r:v%r;}return v;}
+ function expression(){let v=term();while(tokens[i]==="+"||tokens[i]==="-"){const op=tokens[i++],r=term();v=op==="+"?v+r:v-r;}return v;}
+ try{const result=expression();if(i!==tokens.length||depth!==0||!Number.isFinite(result))return null;const neat=Number.isInteger(result)?String(result):String(Number(result.toPrecision(12)));return "Result: "+neat;}catch(_){return null;}
+}
+async function send(){
+  if(generationActive){stopGeneration();return;}
+  const input=$("prompt");
+  let t=input.value.trim();if(!t)return;
+  input.value="";
+  let force=null;
+  if(/^\/web\s+/i.test(t)){force="web";t=t.replace(/^\/web\s+/i,"")}
+  else if(/^\/local\s+/i.test(t)){force="local";t=t.replace(/^\/local\s+/i,"")}
+  if(!t)return;
+  const userTimestamp=new Date().toISOString();add("user",t,userTimestamp);
+  const localTimeAnswer=answerLocalTimeQuestion(t);
+  if(localTimeAnswer){add("bot",localTimeAnswer);recordTurn(t,localTimeAnswer,userTimestamp);await persistChatHistory();return;}
+  const mathAnswer=force==="web"?null:answerSimpleMathQuestion(t);
+  if(mathAnswer){add("bot",mathAnswer);recordTurn(t,mathAnswer,userTimestamp);await persistChatHistory();return;}
+  const webEnabledNow=$("webToggle")?.classList.contains("on")||$("webToggle")?.getAttribute("aria-pressed")==="true";
+  const needsWeb=force==="web"?true:force==="local"?false:(webEnabledNow&&needsCurrentWebInfo(t));
+  generationActive=true;activeAbortController=new AbortController();setGenerationUI(true);
+  if(needsWeb){
+    try{
+      const data=await tavilySearch(t,activeAbortController.signal);
+      if(!generationActive)return;
+      addSearchResults(data);
+      const webSources=(data.results||[]).slice(0,2);
+      const webAnswer=String(data.answer||"").trim().slice(0,600);
+      const webContext=[webAnswer,...webSources.map((x,i)=>`[W${i+1}] ${x.title||"Untitled source"}\nURL: ${x.url||""}\n${String(x.content||"").slice(0,650)}`)].filter(Boolean).join("\n\n");
+      if(engine){
+        const evidence="CURRENT WEB EVIDENCE (cite [W#] labels):\n"+webContext;
+        const fitted=fitEvidencePrompt(t,evidence,"Use only the evidence below for current factual claims. If it is insufficient, say so.\n\n");
+        const messages=buildMessages(fitted.text);
+        const d=add("bot","Search complete. KAMA is analyzing the top sources locally…");
+        const stream=await engine.chat.completions.create({messages,...genSettings(),stream:true});activeStream=stream;
+        let response=await streamChatResponse(stream,d);
+        finishGenerationUI();
+        const refs="\n\nWeb sources: "+webSources.map((x,i)=>`[W${i+1}] ${x.title||x.url||"Source"} — ${x.url||""}`).join(";");
+        if(response.trim()){d.textContent+=refs;response+=refs;recordTurn(t,response,userTimestamp);void persistChatHistory();}
+      }else{
+        const response=String(data.answer||"Web search returned source material, but no local model is loaded to synthesize it.")+"\n\n"+webSources.map((x,i)=>`[W${i+1}] ${x.title||x.url||"Source"} — ${x.url||""}`).join("\n");
+        add("bot",response);recordTurn(t,response,userTimestamp);finishGenerationUI();void persistChatHistory();
+      }
+    }catch(e){if(e?.name==="AbortError")add("sys","Web search or synthesis cancelled.");else add("sys","Web search failed: "+(e?.message||e));}
+    finally{finishGenerationUI()}
+    return;
+  }
+  if(!engine){add("sys","Load a local model first.");generationActive=false;activeAbortController=null;setGenerationUI(false);return;}
+  const d=add("bot","");
+  try{
+    const messages=buildMessages(t);
+    const stream=await engine.chat.completions.create({messages,...genSettings(),stream:true});activeStream=stream;
+    let response=await streamChatResponse(stream,d);
+    const wasStopped=!generationActive;finishGenerationUI();
+    if(response.trim()){
+      recordTurn(t,response,userTimestamp);
+      void persistChatHistory();
+    }
+    if(wasStopped)add("sys","Generation stopped. Partial answer retained.");
+  }catch(e){if(e?.name==="AbortError")add("sys","Generation cancelled.");else if(generationActive)d.textContent="Local model error: "+(e?.message||e);}
+  finally{finishGenerationUI()}
+}
+function setGenerationUI(active){
+  const b=$("send"),composer=$("composer"),projectBtn=$("askProject");
+  if(b){b.textContent=active?"■":"➤";b.setAttribute("aria-label",active?"Stop generation":"Send message");b.title=active?"Stop generation":"Send message";b.classList.toggle("danger",active);b.classList.toggle("primary",!active);b.disabled=!active&&!engine;}
+  if(composer)composer.classList.toggle("busy",active);
+  if(projectBtn){projectBtn.textContent=active?"■ Stop generation":"Ask KAMA";projectBtn.classList.toggle("danger",active);}
+  const historyButton=$("openHistory"),newChatButton=$("newChat");if(historyButton)historyButton.disabled=active;if(newChatButton)newChatButton.disabled=active;
+  $("prompt").disabled=!engine&&!active;
+}
+function finishGenerationUI(){generationActive=false;activeAbortController=null;activeStream=null;setGenerationUI(false);}
+function stopGeneration(){
+  if(!generationActive)return;
+  generationActive=false;
+  try{activeAbortController?.abort()}catch(_){}
+  try{if(engine&&typeof engine.interruptGenerate==="function")engine.interruptGenerate()}catch(_){}
+  try{activeStream?.return?.()}catch(_){}
+  note("Stop requested…");setGenerationUI(false);
+}
+// Explicit bridge for the separate workspace script; module-scoped state is not global in browsers.
+window.kamaIsGenerating=()=>generationActive;
+window.kamaStopGeneration=stopGeneration;
+window.kamaStartExternalGeneration=()=>{if(generationActive)return false;generationActive=true;activeAbortController=new AbortController();setGenerationUI(true);return true;};
+window.kamaSetExternalStream=stream=>{activeStream=stream;};
+window.kamaFinishExternalGeneration=()=>{generationActive=false;activeAbortController=null;activeStream=null;setGenerationUI(false);};
+
+function needsCurrentWebInfo(q){
+  const s=String(q||"").toLowerCase();
+  // Only clear "needs fresh data" signals. Generic words such as "now", "results",
+  // "schedule" or "market" no longer divert a question away from the local model.
+  // Prefix a message with /web to force a search or /local to force the local model.
+  const patterns=[
+    /\blatest\b/, /\btoday\b/, /\btonight\b/, /\byesterday\b/, /\btomorrow\b/,
+    /\bthis (week|month|year)\b/, /\bbreaking\b/, /\bnews\b/,
+    /\bwhat happened\b/, /\bwhat'?s happening\b/, /\bjust announced\b/,
+    /\b(share|stock) price\b/, /\bprice of\b/, /\bnav of\b/, /\bquarterly results?\b/, /\bearnings\b/, /\bipo\b/,
+    /\bweather\b/, /\bforecast\b/, /\b202[6-9]\b/,
+    /\bwho is the (current|new)\b/, /\bcurrent (price|ceo|president|prime minister|rate|status)\b/
+  ];
+  if(patterns.some(rx=>rx.test(s))) return true;
+  if(/\b(verify|fact.?check|check online|search the web|look up)\b/.test(s)) return true;
+  return false;
+}
+async function listWorkspace(){
+ if(!workspace)return;
+ const out=[];
+ for await(const [name,h] of workspace.entries())out.push({name,kind:h.kind});
+ out.sort((a,b)=>a.name.localeCompare(b.name));
+ $("filesList").innerHTML="<h3>Selected workspace</h3>"+out.map(x=>'<div class="file">'+esc(x.name)+' <small>('+x.kind+')</small></div>').join("");
+}
+// Chat controls
+$("webToggle").onclick=()=>{
+  webEnabled=!webEnabled;
+  setWebUI();
+  note(webEnabled
+    ? "Web fallback enabled: current-information questions will use Tavily."
+    : "Web fallback disabled: answers use the local model only.");
+};
+
+$("send").onclick=()=>generationActive?stopGeneration():send();
+$("clearChat").onclick=async()=>{if(generationActive)stopGeneration();if(!confirm("Clear this conversation history? This does not delete your knowledge documents."))return;history=[{role:"system",content:$("systemPrompt").value}];localStorage.removeItem("kama_chat_history");try{const root=window.kamaWorkspaceRoot;if(root){const data=await root.getDirectoryHandle("data",{create:true});const fh=await data.getFileHandle("chat_history.json",{create:true});const w=await fh.createWritable();await w.write(JSON.stringify({messages:[]}));await w.close();}}catch(_){}renderSavedHistory();};
+$("openHistory").onclick=()=>setHistoryDrawer(true);$("closeHistory").onclick=()=>setHistoryDrawer(false);$("newChat").onclick=startNewChat;
+$("historyBackdrop").addEventListener("click",e=>{if(e.target===$("historyBackdrop"))setHistoryDrawer(false);});
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&$("historyBackdrop").classList.contains("open"))setHistoryDrawer(false);});
+renderChatSessions();
+
+$("prompt").addEventListener("keydown",(e)=>{
+  if(e.key==="Enter" && !e.shiftKey){
+    e.preventDefault();
+    if(!$("send").disabled) send();
+  }
+});
+
+async function readPersistentText(dir,name){try{const h=await dir.getFileHandle(name,{create:false});return await (await h.getFile()).text()}catch(e){return null}}
+async function writePersistentText(dir,name,text){const h=await dir.getFileHandle(name,{create:true});const w=await h.createWritable();await w.write(text);await w.close()}
+async function loadKamaPersistentConfig(root){
+  const env=await root.getDirectoryHandle(".env",{create:true});
+  const configs=await root.getDirectoryHandle("configs",{create:true});
+  const envText=await readPersistentText(env,"tavily.env");
+  const promptText=await readPersistentText(configs,"system_prompt.txt");
+  const settingsText=await readPersistentText(configs,"app_settings.json");
+  const memoryText=await readPersistentText(configs,"memory.md");
+  if(memoryText!==null){$("memoryNotes").value=memoryText;localStorage.setItem("kama_memory_notes",memoryText);}else{await writePersistentText(configs,"memory.md","");}
+  try{
+    const data=await root.getDirectoryHandle("data",{create:true}),archiveFiles=new Set(),archived=[];
+    const indexText=await readPersistentText(data,"chat_sessions.json");
+    if(indexText){try{const idx=JSON.parse(indexText);if(idx&&typeof idx.active_chat_id==="string")window.kamaRestoreActiveChatId(idx.active_chat_id,true);for(const s of Array.isArray(idx.sessions)?idx.sessions:[])if(s&&typeof s.id==="string")archiveFiles.add(s.archive_file||chatArchiveFilename(s.id,s.created_at));}catch(e){console.warn("Workspace chat_sessions.json is invalid; scanning archive folder.",e);}}
+    let archiveDir=null;try{archiveDir=await data.getDirectoryHandle("chat_history",{create:false});}catch(_){ }
+    if(archiveDir){
+      for(const name of archiveFiles){try{const txt=await readPersistentText(archiveDir,name);if(txt){const session=JSON.parse(txt);if(session&&typeof session.id==="string"&&Array.isArray(session.messages))archived.push(session);}}catch(e){console.warn("Skipping unreadable chat archive",name,e);}}
+      for await(const [name,handle] of archiveDir.entries())if(handle.kind==="file"&&name.endsWith(".json")&&!archiveFiles.has(name)){try{const session=JSON.parse(await (await handle.getFile()).text());if(session&&typeof session.id==="string"&&Array.isArray(session.messages))archived.push(session);}catch(e){console.warn("Skipping invalid chat archive",name,e);}}
+    }
+    if(archived.length)window.kamaMergeArchivedSessions(archived);
+    const ch=await readPersistentText(data,"chat_history.json");let activeMessages=null;
+    if(ch){try{const parsed=JSON.parse(ch);if(Array.isArray(parsed.messages)){activeMessages=parsed.messages.filter(x=>x.role==="user"||x.role==="assistant").slice(-80);if(typeof parsed.conversation_id==="string")window.kamaRestoreActiveChatId(parsed.conversation_id,true);}}catch(e){console.warn("Legacy active chat_history.json is invalid.",e);}}
+    if(!activeMessages){const active=chatSessions.find(x=>x.id===activeChatId);if(active)activeMessages=(active.messages||[]).filter(x=>x.role==="user"||x.role==="assistant").slice(-80);}
+    if(activeMessages){history=[{role:"system",content:$("systemPrompt").value},...activeMessages];localStorage.setItem("kama_chat_history",JSON.stringify(activeMessages));renderSavedHistory();}
+  }catch(e){console.warn("Workspace chat archives could not be loaded.",e);}
+  let changed=false;
+  if(promptText!==null){
+    const v=promptText.trim();
+    if(v){$("systemPrompt").value=v;localStorage.setItem("kama_system_prompt",v);if(history.length)history[0]={role:"system",content:v};}
+  }else{await writePersistentText(configs,"system_prompt.txt",$("systemPrompt").value);
+  await writePersistentText(configs,"memory.md",$("memoryNotes").value||"");changed=true;}
+  if(envText!==null){
+    const m=envText.match(/^TAVILY_API_KEY=(.*)$/m),t=envText.match(/^WEB_TOPIC=(.*)$/m),d=envText.match(/^WEB_DEPTH=(.*)$/m);
+    if(m)tavilyKey=m[1].trim(); if(t)webTopic=t[1].trim()||"general"; if(d)webDepth=d[1].trim()||"advanced";
+  }else{await writePersistentText(env,"tavily.env",`TAVILY_API_KEY=${tavilyKey}\nWEB_TOPIC=${webTopic}\nWEB_DEPTH=${webDepth}\n`);changed=true;}
+  if(settingsText!==null){try{const x=JSON.parse(settingsText);if(x.web_topic)webTopic=x.web_topic;if(x.web_depth)webDepth=x.web_depth;}catch(_){} }
+  await writePersistentText(configs,"app_settings.json",JSON.stringify({web_topic:webTopic,web_depth:webDepth,updated_at:new Date().toISOString()},null,2)+"\n");
+  localStorage.setItem("kama_tavily_key",tavilyKey);localStorage.setItem("kama_web_topic",webTopic);localStorage.setItem("kama_web_depth",webDepth);
+  $("tavilyKey").value=tavilyKey;$("webTopic").value=webTopic;$("webDepth").value=webDepth;setWebUI();
+  $("persistStatus").textContent="Persistent files active in workspace: .env/ + configs/";
+  $("promptPersistStatus").textContent="System prompt: configs/system_prompt.txt";
+  $("memoryStatus").textContent="Memory: configs/memory.md";
+  note(changed?"KAMA persistent settings initialized in workspace.":"KAMA persistent settings loaded from workspace.");
+  void persistChatHistory();
+}
+async function saveKamaPersistentConfig(){
+  const root=window.kamaWorkspaceRoot;if(!root)throw new Error("KAMA workspace is not connected");
+  const env=await root.getDirectoryHandle(".env",{create:true}),configs=await root.getDirectoryHandle("configs",{create:true});
+  await writePersistentText(env,"tavily.env",`TAVILY_API_KEY=${tavilyKey}\nWEB_TOPIC=${webTopic}\nWEB_DEPTH=${webDepth}\n`);
+  await writePersistentText(configs,"system_prompt.txt",$("systemPrompt").value);
+  await writePersistentText(configs,"memory.md",$("memoryNotes").value||"");
+  await writePersistentText(configs,"app_settings.json",JSON.stringify({web_topic:webTopic,web_depth:webDepth,updated_at:new Date().toISOString()},null,2)+"\n");
+  $("persistStatus").textContent="Persistent files active in workspace: .env/ + configs/";
+  $("promptPersistStatus").textContent="System prompt: configs/system_prompt.txt";
+}
+window.loadKamaPersistentConfig=loadKamaPersistentConfig;
+window.saveKamaPersistentConfig=saveKamaPersistentConfig;
+window.setWebUI=setWebUI;
+
+$("saveMemory").onclick=async()=>{try{localStorage.setItem("kama_memory_notes",$("memoryNotes").value);if(window.saveKamaPersistentConfig)await window.saveKamaPersistentConfig();$("memoryStatus").textContent="Memory saved to configs/memory.md";}catch(e){$("memoryStatus").textContent="Memory saved locally; workspace write failed: "+e.message;}};
+$("clearMemory").onclick=async()=>{if(!confirm("Clear persistent memory notes?"))return;$("memoryNotes").value="";localStorage.removeItem("kama_memory_notes");if(window.saveKamaPersistentConfig)await window.saveKamaPersistentConfig();$("memoryStatus").textContent="Memory cleared.";};
+$("savePrompt").onclick=async()=>{
+  const value=$("systemPrompt").value;
+  localStorage.setItem("kama_system_prompt",value);
+  if(history.length)history[0]={role:"system",content:value};
+  if(window.saveKamaPersistentConfig){try{await window.saveKamaPersistentConfig();note("System prompt saved to the KAMA workspace.");}catch(e){note("System prompt saved in Chrome storage; workspace save failed: "+e.message)}}
+  else note("System prompt saved locally.");
+};
+
+const saved=localStorage.getItem("kama_system_prompt");if(saved)$("systemPrompt").value=saved;
+const savedMemory=localStorage.getItem("kama_memory_notes");if(savedMemory!==null&&$("memoryNotes"))$("memoryNotes").value=savedMemory;
+$("tavilyKey").value=tavilyKey;
+$("webTopic").value=webTopic;
+$("webDepth").value=webDepth;
+$("saveWeb").onclick=async()=>{
+  tavilyKey=$("tavilyKey").value.trim();
+  webTopic=$("webTopic").value;
+  webDepth=$("webDepth").value;
+  localStorage.setItem("kama_tavily_key",tavilyKey);
+  localStorage.setItem("kama_web_topic",webTopic);
+  localStorage.setItem("kama_web_depth",webDepth);
+  if(window.saveKamaPersistentConfig){try{await window.saveKamaPersistentConfig();note("Web search settings saved to the KAMA workspace.");}catch(e){note("Saved in Chrome storage; workspace save failed: "+e.message)}}
+  setWebUI();
+};
+setWebUI();
+
+function fillGenInputs(){
+  $("genTemp").value=numSetting("kama_temp",0.2);$("genTopP").value=numSetting("kama_top_p",0.9);
+  $("genRep").value=numSetting("kama_rep",1.0);$("genMax").value=numSetting("kama_max",512);$("genCtx").value=numSetting("kama_ctx",0);
+}
+fillGenInputs();
+$("saveGen").onclick=()=>{
+  const clamp=(v,lo,hi,d)=>{v=parseFloat(v);return Number.isFinite(v)?Math.min(hi,Math.max(lo,v)):d};
+  localStorage.setItem("kama_temp",clamp($("genTemp").value,0,2,0.2));
+  localStorage.setItem("kama_top_p",clamp($("genTopP").value,0.1,1,0.9));
+  localStorage.setItem("kama_rep",clamp($("genRep").value,1,2,1));
+  localStorage.setItem("kama_max",clamp($("genMax").value,16,4096,512));
+  localStorage.setItem("kama_ctx",clamp($("genCtx").value,0,8192,0));
+  fillGenInputs();
+  $("genStatus").textContent="Saved. Context limit applies the next time you load a model.";
+};
+async function refreshStorage(){
+  $("storageInfo").textContent=await storageReport();
+  let names=[];try{names=(await caches.keys()).filter(n=>n.startsWith("webllm/"))}catch(_){}
+  let count=0;try{for(const n of names){count+=(await (await caches.open(n)).keys()).length}}catch(_){}
+  $("storageInfo").textContent+=" • staged cache entries: "+count;
+  $("libInfo").textContent="WebLLM library: "+(webllm?webllmSource:"not loaded")+". For fully offline use, copy "+WEBLLM_LOCAL_FILE+" into the workspace libs/ folder.";
+}
+$("refreshStorage").onclick=refreshStorage;
+$("clearStaged").onclick=async()=>{
+  if(!confirm("Delete the staged model cache? Your files in models/ are not touched."))return;
+  try{for(const n of ["webllm/model","webllm/config","webllm/wasm"])await caches.delete(n);note("Staged model cache cleared.")}catch(e){note("Clear failed: "+(e?.message||e))}
+  refreshStorage();
+};
+refreshStorage();
+$("runSanity").onclick=async()=>{
+  const out=$("sanityOut");
+  if(!engine){out.textContent="Load a model first.";return}
+  if(generationActive){out.textContent="Wait for the current reply to finish.";return}
+  generationActive=true;setGenerationUI(true);
+  out.textContent="Running…";
+  const run=async(text,max)=>{
+    const msgs=isGemmaModel()?[{role:"user",content:text}]:[{role:"system",content:"You are a helpful assistant."},{role:"user",content:text}];
+    const r=await engine.chat.completions.create({messages:msgs,temperature:0,max_tokens:max,stream:false});
+    return String(r.choices?.[0]?.message?.content||"").trim();
+  };
+  try{
+    const t0=performance.now();
+    const a=await run("What is 25+35? Reply with only the number.",12);
+    const b=await run("Write one short English sentence about the sun.",40);
+    const okA=/\b60\b/.test(a);
+    const okB=/[A-Za-z]{3,}/.test(b)&&((b.match(/[A-Za-z ,.']/g)||[]).length/Math.max(1,b.length))>0.9;
+    out.textContent="Arithmetic: "+(okA?"PASS":"FAIL")+"  → "+a+"\nEnglish: "+(okB?"PASS":"FAIL")+"  → "+b+"\nTime: "+((performance.now()-t0)/1000).toFixed(1)+" s";
+  }catch(e){out.textContent="Test error: "+(e?.message||e)}
+  finally{generationActive=false;setGenerationUI(false)}
+};
+$("offline").onclick=()=>{localStorage.setItem("kama_offline_test","passed");$("offline").textContent="Offline test marked ✓";note("Offline test marked locally.")};
+
+async function adapterDetails(ad){
+  if(!ad)return "no adapter";
+  const f16=ad.features?.has("shader-f16");
+  let info="";try{const i=ad.info||(ad.requestAdapterInfo?await ad.requestAdapterInfo():null);if(i)info=[i.vendor,i.architecture,i.description].filter(Boolean).join(" ")}catch(_){}
+  const lim=ad.limits||{};
+  return "shader-f16: <b class='"+(f16?"ok":"bad")+"'>"+!!f16+"</b><br>Max buffer: <b>"+(lim.maxBufferSize?Math.round(lim.maxBufferSize/1048576)+" MB":"?")+"</b><br>Max storage binding: <b>"+(lim.maxStorageBufferBindingSize?Math.round(lim.maxStorageBufferBindingSize/1048576)+" MB":"?")+"</b>"+(info?"<br>GPU: <b>"+esc(info)+"</b>":"");
+}
+async function diagnostics(){
+ const gpu=!!navigator.gpu,secure=!!isSecureContext;
+ $("gpu").textContent="WebGPU: "+(gpu?"AVAILABLE":"NOT AVAILABLE");$("gpu").className="badge "+(gpu?"ok":"bad");
+ $("secure").textContent="Secure: "+secure;$("secure").className="badge "+(secure?"ok":"bad");
+ $("origin").textContent="Origin: "+location.protocol;$("origin").className="badge "+(secure?"ok":"bad");
+ let ad=null;if(gpu){try{ad=await navigator.gpu.requestAdapter()}catch(e){}}
+ $("diag").innerHTML="URL: <code>"+esc(location.href)+"</code><br>Protocol: <b>"+esc(location.protocol)+"</b><br>Secure context: <b class='"+(secure?"ok":"bad")+"'>"+secure+"</b><br>WebGPU API: <b class='"+(gpu?"ok":"bad")+"'>"+gpu+"</b><br>GPU adapter: <b class='"+(ad?"ok":"bad")+"'>"+!!ad+"</b><br>Directory Picker: <b>"+!!window.showDirectoryPicker+"</b><br>File System Access: <b>"+(!!window.showDirectoryPicker&&!!window.indexedDB)+"</b><br>"+(await adapterDetails(ad))+"<br>WebLLM import: <b>"+(webllm?webllmSource:"not loaded")+"</b><br>Web search key: <b>"+(!!tavilyKey)+"</b><br>Storage estimate API: <b>"+!!(navigator.storage&&navigator.storage.estimate)+"</b><br>Offline flag: <b>"+(localStorage.getItem("kama_offline_test")==="passed")+"</b>";
+ $("status").textContent=gpu?"WEBGPU DETECTED":"WEBGPU NOT FOUND";
+ note(webllm?"Chromium environment detected. Ready for model test.":"WebLLM library needs to be loaded.");
+}
+renderModels();diagnostics();
+</script>
+
+
+<script>
+(()=>{
+const S={root:null,files:new Map(),active:null,handle:null,knowledgeRoots:[]},$=id=>document.getElementById(id);
+const ext=/\.(py|js|ts|html|css|json|ya?ml|md|txt|csv|xml|toml|ini|sh|bat|sql|java|c|cpp|h|hpp|jsx|tsx|pdf|docx|xlsx)$/i;
+const skip=new Set(["node_modules",".git",".venv","__pycache__",".cache","models","libs",".env","indexes"]);
+const status=s=>$("projectStatus").textContent=s;
+const INDEX_NAME="kama-knowledge-index.json";let knowledgeIndex=[],knowledgeIndexLoaded=false,knowledgeIndexLoadPromise=null;
+function fileType(name){return (name.split(".").pop()||"").toLowerCase()}
+async function walk(dir,prefix="",opts={}){
+ const out=[];const depth=prefix?prefix.split("/").filter(Boolean).length:0;let count=0;
+ try{
+  for await(const [name,h] of dir.entries()){
+   count++;const path=prefix+name;
+   if(h.kind==="directory"){
+    if(!skip.has(name.toLowerCase())&&!name.startsWith(".")){
+     let children=[];if(depth<12){try{children=await walk(h,path+"/",opts)}catch(e){children=[{name:"Folder unavailable: "+(e.message||e),kind:"error",path:path+"/"}];}}
+     out.push({name,kind:"directory",path,children});
+    }
+   }else if(ext.test(name)){
+    const rec={name,kind:"file",path};out.push(rec);S.files.set(path,path);
+   }
+   if(count%40===0)await new Promise(r=>setTimeout(r,0));
+  }
+ }catch(e){
+  if(!prefix)throw e;
+  out.push({name:"Folder access issue: "+(e.message||e),kind:"error",path:prefix});
+ }
+ return out.sort((a,b)=>a.kind===b.kind?a.name.localeCompare(b.name):a.kind==="directory"?-1:1);
+}
+function renderNodes(nodes,el){
+ for(const x of nodes){const d=document.createElement("div");d.className="tree-item "+(x.kind==="directory"?"tree-dir":"");d.textContent=(x.kind==="directory"?"📁 ":"📄 ")+x.name;el.appendChild(d);
+  if(x.kind==="directory"){const c=document.createElement("div");c.className="tree-children";c.style.display="none";el.appendChild(c);d.onclick=()=>{c.style.display=c.style.display==="none"?"block":"none";if(!c.dataset.rendered){renderNodes(x.children||[],c);c.dataset.rendered="1"}}}
+  else if(x.kind==="file")d.onclick=()=>openFile(x.path);else d.style.color="#ff9a76";
+ }
+}
+async function ensurePermission(handle,mode="read",allowPrompt=true){
+ if(typeof handle.queryPermission!=="function")return true;
+ let p=await handle.queryPermission({mode});
+ // Permission prompts must be initiated by a user gesture. Background indexing must never
+ // wait on a prompt that the browser is not allowed to display.
+ if(p!=="granted"&&allowPrompt&&typeof handle.requestPermission==="function")p=await handle.requestPermission({mode});
+ if(p!=="granted")throw new DOMException("Permission is "+p+". Reconnect the folder and grant "+mode+" access.","NotAllowedError");
+ return true;
+}
+async function resolveFileHandle(root,relativePath,allowPrompt=true){
+ const parts=String(relativePath).split("/").filter(Boolean);if(!parts.length)throw new Error("Empty file path");
+ await ensurePermission(root,"read",allowPrompt);let dir=root;
+ for(const part of parts.slice(0,-1))dir=await dir.getDirectoryHandle(part,{create:false});
+ return await dir.getFileHandle(parts[parts.length-1],{create:false});
+}
+async function renderWorkspaceTree(){S.files.clear();$("fileTree").innerHTML="";const nodes=await walk(S.root);renderNodes(nodes,$("fileTree"));$("fileTree").dataset.scanned="1";return nodes;}
+async function openFile(path){try{const h=await resolveFileHandle(S.root,path);const f=await h.getFile();if(f.size>8*1024*1024)throw new Error("File is larger than the 8 MB editor safety limit.");$("activeFile").textContent=path;$("fileEditor").value=await f.text();S.active=path;S.handle=null;$("saveFile").disabled=false;$("askFile").disabled=false;status("Opened "+path)}catch(e){status("Open failed: "+path+" — "+(e.message||e));}}
+async function connectWorkspace(){if(!window.showDirectoryPicker){status("Bare Browser does not expose showDirectoryPicker on this build or this page origin. Update Bare and open KAMA over localhost/HTTPS; use Import Files as fallback.");return}try{const d=await window.showDirectoryPicker({id:"kama-workspace",mode:"readwrite"});await initialiseWorkspace(d);await saveWorkspaceHandle(d);localStorage.setItem("kama_workspace_connected","true");status("Workspace connected: "+d.name);$("fileStatus").textContent="Connected: "+d.name+" (permission saved by Bare)";}catch(e){if(e.name!=="AbortError")status("Connect failed: "+e.message)}}
+async function initialiseWorkspace(d){
+ if(S.root!==d){knowledgeIndex=[];knowledgeIndexLoaded=false;knowledgeIndexLoadPromise=null;}
+ S.root=d;window.kamaWorkspaceRoot=d;
+ try{S.knowledgeRoots=await loadKnowledgeRoots();}catch(_){S.knowledgeRoots=[];}
+ for(const n of ["models","projects","knowledge","data","configs","logs","libs","indexes"])await d.getDirectoryHandle(n,{create:true});
+ if(window.loadKamaPersistentConfig)await window.loadKamaPersistentConfig(d);
+ if(window.kamaOnWorkspace)window.kamaOnWorkspace();
+ try{await renderWorkspaceTree();}catch(e){status("Workspace connected; file-tree scan had an issue: "+(e.message||e));}
+ if(window.scanLocalModels)window.scanLocalModels();
+ $("fileStatus").textContent="Workspace connected: "+d.name;
+}
+async function restoreWorkspace(){try{
+ const db=await openDB();const h=await idbGet(db,"workspace");db.close();
+ if(!h){$("fileStatus").textContent="No saved workspace. Tap Connect KAMA Workspace.";return false;}
+ let perm=await h.queryPermission({mode:"readwrite"});
+ if(perm!=="granted"){$("fileStatus").textContent="Workspace remembered. Tap Reconnect and grant folder permission.";return false;}
+ await initialiseWorkspace(h);$("fileStatus").textContent="Connected automatically: "+h.name;return true;
+ }catch(e){$("fileStatus").textContent="No saved workspace yet: "+(e.message||e);return false}}
+function openDB(){return new Promise((resolve,reject)=>{const r=indexedDB.open("kama-mobile-ai",1);r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains("handles"))r.result.createObjectStore("handles")};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
+function idbGet(db,key){return new Promise((resolve,reject)=>{const r=db.transaction("handles","readonly").objectStore("handles").get(key);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
+async function loadKnowledgeRoots(){const db=await openDB();const a=await idbGet(db,"knowledgeRoots");db.close();return Array.isArray(a)?a:[]}
+async function saveKnowledgeRoots(){const db=await openDB();await new Promise((resolve,reject)=>{const tx=db.transaction("handles","readwrite");tx.objectStore("handles").put(S.knowledgeRoots,"knowledgeRoots");tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error)});db.close()}
+async function saveWorkspaceHandle(d){const db=await openDB();await new Promise((resolve,reject)=>{const tx=db.transaction("handles","readwrite");tx.objectStore("handles").put(d,"workspace");tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error)});db.close()}
+async function saveFile(){if(!S.active||!S.root)return;try{const h=await resolveFileHandle(S.root,S.active);await ensurePermission(S.root,"readwrite");const w=await h.createWritable();await w.write($("fileEditor").value);await w.close();status("Saved "+S.active);if(window.refreshKnowledgeIndex)await window.refreshKnowledgeIndex(false)}catch(e){status("Save failed: "+e.message)}}
+async function searchProject(){const q=$("fileSearch").value.trim().toLowerCase(),box=$("searchResults");box.innerHTML="";if(!q){box.textContent="Enter a search term.";return}if(!S.files.size){box.textContent="No supported project files found. Reconnect or refresh workspace.";return}let n=0;for(const path of S.files.keys()){if(n>=100)break;try{const h=await resolveFileHandle(S.root,path);const f=await h.getFile();if(f.size>5*1024*1024)continue;const c=await f.text(),i=c.toLowerCase().indexOf(q);if(i>=0){const d=document.createElement("div");d.className="search-hit";d.textContent=path+" — "+c.slice(Math.max(0,i-70),i+Math.max(q.length,130)).replace(/\s+/g," ");d.onclick=()=>openFile(path);box.appendChild(d);n++}}catch(e){/* stale entries are skipped; path handles are reacquired on next scan */}}if(!n)box.textContent="No matches in readable, supported project files."}
+async function askProject(){const q=$("projectQuestion").value.trim();if(!q)return;const eng=window.kamaEngine;if(!eng){$("projectAnswer").textContent="Load a local model first.";return}if(window.kamaIsGenerating?.()){window.kamaStopGeneration?.();return;}if(!window.kamaStartExternalGeneration?.())return;let r="";try{
+ const retrieval=await retrieveKnowledge(q,8);let selected="";
+ if(S.active){const h=await resolveFileHandle(S.root,S.active);const f=await h.getFile();if(f.size<5*1024*1024)selected="SELECTED FILE: "+S.active+"\n"+(await f.text()).slice(0,16000)}
+ const ctx=(selected?selected+"\n\n":"")+retrieval.context;
+ const mem=String($("memoryNotes")?.value||"").trim();const sysText="You are KAMA, a precise local software engineering assistant. Use supplied project and knowledge excerpts as evidence. Cite source labels such as [K1]. Do not invent files, APIs, code or facts. State when evidence is insufficient."+(mem?"\n\nPERSISTENT USER MEMORY:\n"+mem:"");
+ const userText="QUESTION:\n"+q+"\n\nRETRIEVED PROJECT / KNOWLEDGE CONTEXT:\n"+ctx;
+ const fit=window.kamaFitText(userText,Math.ceil(sysText.length/3.2));
+ $("projectAnswer").textContent=fit.cut?"(Context trimmed to fit the model window.)\n\n":"";
+ const gs=window.kamaGenSettings();const stream=await eng.chat.completions.create({messages:window.kamaBuildProjectMessages(sysText,fit.text),temperature:Math.min(gs.temperature,0.2),top_p:gs.top_p,max_tokens:Math.max(gs.max_tokens,700),stream:true});window.kamaSetExternalStream(stream);
+ for await(const ch of stream){if(!window.kamaIsGenerating?.())break;r+=ch.choices?.[0]?.delta?.content||"";$("projectAnswer").textContent=(fit.cut?"(Context trimmed to fit the model window.)\n\n":"")+r;}
+ if(retrieval.sources?.length){const refs="\n\nSources: "+retrieval.sources.map((x,i)=>`[K${i+1}] ${x.source}`).join("; ");$("projectAnswer").textContent+=refs;}
+ }catch(e){$("projectAnswer").textContent="AI error: "+(e.message||e)}finally{window.kamaFinishExternalGeneration?.()}}
+// Browser-side extraction helpers, loaded only when the file type needs them.
+async function loadScript(src){return new Promise((resolve,reject)=>{const old=[...document.scripts].find(x=>x.src===src);if(old){if(old.dataset.loaded==="1")return resolve();old.addEventListener("load",resolve,{once:true});old.addEventListener("error",reject,{once:true});return;}const s=document.createElement("script");s.src=src;s.onload=()=>{s.dataset.loaded="1";resolve()};s.onerror=()=>reject(new Error("Could not load document parser: "+src));document.head.appendChild(s)})}
+async function loadParser(localName,cdnUrl){try{const root=window.kamaWorkspaceRoot;if(root){const libs=await root.getDirectoryHandle("libs",{create:false});const fh=await libs.getFileHandle(localName,{create:false});const url=URL.createObjectURL(new Blob([await(await fh.getFile()).arrayBuffer()],{type:"text/javascript"}));await loadScript(url);return url;}}catch(_){}await loadScript(cdnUrl);return cdnUrl;}
+async function extractDocument(file,path){
+ const ext=fileType(path);
+ if(ext==="pdf"){
+  await loadParser("pdf.min.js","https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js");const pdfjs=window.pdfjsLib;if(!pdfjs)throw new Error("PDF.js unavailable");
+  let worker="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";try{const libs=await window.kamaWorkspaceRoot.getDirectoryHandle("libs",{create:false});const wf=await libs.getFileHandle("pdf.worker.min.js",{create:false});worker=URL.createObjectURL(new Blob([await(await wf.getFile()).arrayBuffer()],{type:"text/javascript"}));}catch(_){}pdfjs.GlobalWorkerOptions.workerSrc=worker;
+  const pdf=await pdfjs.getDocument({data:await file.arrayBuffer()}).promise;const pages=[];
+  for(let n=1;n<=pdf.numPages;n++){const pg=await pdf.getPage(n),c=await pg.getTextContent();pages.push({text:c.items.map(x=>x.str).join(" "),page:n});if(n%4===0)await new Promise(r=>setTimeout(r,0));}
+  return pages;
+ }
+ if(ext==="docx"){
+  // Prefer Mammoth when available. If its CDN is blocked/offline, extract the DOCX
+  // package directly with JSZip; DOCX is a ZIP containing WordprocessingML XML.
+  try{
+   await loadParser("mammoth.browser.min.js","https://cdnjs.cloudflare.com/ajax/libs/mammoth.js/1.8.0/mammoth.browser.min.js");
+   if(window.mammoth){const r=await window.mammoth.extractRawText({arrayBuffer:await file.arrayBuffer()});if(String(r.value||"").trim())return [{text:r.value,page:null}];}
+  }catch(mammothError){console.warn("Mammoth unavailable; using built-in DOCX XML extraction:",mammothError);}
+  try{
+   if(!window.JSZip)await loadParser("jszip.min.js","https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js");
+   if(!window.JSZip)throw new Error("JSZip unavailable");
+   const zip=await window.JSZip.loadAsync(await file.arrayBuffer());
+   const xmlNames=Object.keys(zip.files).filter(n=>/^word\/(document|header[0-9]*|footer[0-9]*|footnotes|endnotes)\.xml$/i.test(n));
+   const parts=[];
+   for(const name of xmlNames){
+    const xmlText=await zip.files[name].async("text");
+    const xml=new DOMParser().parseFromString(xmlText,"application/xml");
+    if(xml.querySelector("parsererror"))continue;
+    const paragraphs=Array.from(xml.getElementsByTagNameNS("*","p"));
+    const lines=paragraphs.map(p=>{
+     const bits=[];for(const node of Array.from(p.getElementsByTagNameNS("*","t")))bits.push(node.textContent||"");
+     for(const tab of Array.from(p.getElementsByTagNameNS("*","tab")))bits.push("\t");
+     return bits.join("").trim();
+    }).filter(Boolean);
+    if(lines.length)parts.push(lines.join("\n"));
+   }
+   const text=parts.join("\n\n").trim();
+   if(!text)throw new Error("No readable text found in Word document XML");
+   return [{text,page:null}];
+  }catch(fallbackError){throw new Error("DOCX extraction failed. Mammoth and ZIP/XML fallback were unavailable: "+(fallbackError.message||fallbackError));}
+ }
+ if(ext==="xlsx"){
+  await loadParser("xlsx.full.min.js","https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js");const wb=window.XLSX.read(await file.arrayBuffer(),{type:"array"});return wb.SheetNames.map(n=>({text:"SHEET: "+n+"\n"+window.XLSX.utils.sheet_to_csv(wb.Sheets[n]),page:n}));
+ }
+ const raw=await file.text();
+ if(ext==="html"){
+  const doc=new DOMParser().parseFromString(raw,"text/html");
+  doc.querySelectorAll("script,style,noscript,svg,template,iframe,canvas").forEach(n=>n.remove());
+  const title=doc.querySelector("title")?.textContent?.trim()||"";
+  return [{text:(title?"TITLE: "+title+"\n":"")+(doc.body?.innerText||doc.body?.textContent||""),page:null}];
+ }
+ return [{text:raw,page:null}];
+}
+function splitChunks(text,maxChars=2200,overlap=260){
+ const clean=String(text||"").replace(/\u0000/g," ").replace(/[ \t]+/g," ").replace(/\n{3,}/g,"\n\n").trim();if(!clean)return[];
+ const out=[];let start=0;while(start<clean.length){let end=Math.min(clean.length,start+maxChars);if(end<clean.length){const cut=Math.max(clean.lastIndexOf("\n",end),clean.lastIndexOf(" ",end));if(cut>start+maxChars*.6)end=cut;}const part=clean.slice(start,end).trim();if(part)out.push(part);if(end>=clean.length)break;start=Math.max(start+1,end-overlap);}return out;
+}
+function makeChunks(path,pages){const out=[];for(const pg of pages){for(const chunk of splitChunks(pg.text)){out.push({source:path,page:pg.page||null,text:chunk});}}return out;}
+async function loadKnowledgeIndex(){
+ if(!S.root)return;
+ knowledgeIndex=[];
+ try{const idx=await S.root.getDirectoryHandle("indexes",{create:true});const fh=await idx.getFileHandle(INDEX_NAME,{create:false});const raw=JSON.parse(await(await fh.getFile()).text());if(Array.isArray(raw.chunks))knowledgeIndex=raw.chunks.filter(x=>x&&typeof x.source==="string"&&typeof x.text==="string");}
+ catch(e){if(e.name!=="NotFoundError")console.warn("KAMA knowledge index could not be loaded:",e);}
+ knowledgeIndexLoaded=true;
+ updateKnowledgeUI();
+}
+async function ensureKnowledgeLoaded(){
+ if(!S.root)return false;
+ if(knowledgeIndexLoaded)return true;
+ if(!knowledgeIndexLoadPromise)knowledgeIndexLoadPromise=loadKnowledgeIndex().finally(()=>{knowledgeIndexLoadPromise=null;});
+ await knowledgeIndexLoadPromise;return knowledgeIndexLoaded;
+}
+async function persistKnowledgeIndex(){
+ const idx=await S.root.getDirectoryHandle("indexes",{create:true});const fh=await idx.getFileHandle(INDEX_NAME,{create:true});const w=await fh.createWritable();
+ try{await w.write(JSON.stringify({version:2,updated_at:new Date().toISOString(),chunks:knowledgeIndex}));await w.close();}
+ catch(e){try{await w.abort();}catch(_){}throw e;}
+}
+function updateKnowledgeUI(){
+ const stat=$("knowledgeStatus");if(stat)stat.textContent=knowledgeIndex.length+" searchable chunks indexed locally.";
+ const box=$("knowledgeFiles");if(box){box.innerHTML="";const names=[...new Set(knowledgeIndex.map(x=>x.source))];names.slice(0,150).forEach(n=>{const d=document.createElement("div");d.className="knowledge-row";d.textContent="📄 "+n;box.appendChild(d)});if(names.length>150){const d=document.createElement("div");d.className="knowledge-row";d.textContent="… and "+(names.length-150)+" more files";box.appendChild(d)}}
+}
+const KNOWLEDGE_EXT=/\.(pdf|docx|xlsx|csv|tsv|txt|md|markdown|log|json|ya?ml|xml|html?|css|js|mjs|jsx|ts|tsx|py|java|kt|kts|gradle|c|cc|cpp|h|hpp|cs|go|rs|rb|php|sh|bat|sql|ini|toml|cfg|conf|properties|ino|gcode)$/i;
+const MAX_KNOWLEDGE_FILES=1200,MAX_KNOWLEDGE_FILE_BYTES=12*1024*1024,FILE_TIMEOUT_MS=45000;
+const yieldUI=()=>new Promise(resolve=>setTimeout(resolve,0));
+async function collectDocumentRecords(root,displayPrefix="",skipDirs=skip,onProgress=()=>{}){
+ const out=[];let visited=0,folderErrors=[];
+ async function visit(dir,rel=""){
+  let entries;
+  try{entries=dir.entries();}
+  catch(e){folderErrors.push((rel||".")+": "+(e.message||e));return;}
+  try{
+   for await(const [name,h] of entries){
+    if(indexCancel)break;
+    visited++;const childRel=rel?rel+"/"+name:name;
+    if(h.kind==="directory"){
+     const low=name.toLowerCase();
+     if(!skipDirs.has(low)&&!low.startsWith(".")&&out.length<MAX_KNOWLEDGE_FILES){
+      try{await visit(h,childRel);}catch(e){folderErrors.push(childRel+": "+(e.message||e));}
+     }
+    }else if(KNOWLEDGE_EXT.test(name)){
+     out.push({root,handle:h,relativePath:childRel,path:displayPrefix+childRel,name});
+     if(out.length>=MAX_KNOWLEDGE_FILES)break;
+    }
+    if(visited%20===0){onProgress(visited,out.length,childRel);await yieldUI();}
+   }
+  }catch(e){folderErrors.push((rel||".")+": "+(e.name?e.name+" — ":"")+(e.message||e));}
+ }
+ await visit(root);
+ return {records:out,visited,folderErrors,limited:out.length>=MAX_KNOWLEDGE_FILES};
+}
+function updateIndexButton(){
+ const button=$("indexKnowledge");if(!button)return;
+ button.textContent=indexing?"■ Stop indexing":"↻ Force indexing";
+ button.classList.toggle("danger",indexing);button.classList.toggle("primary",!indexing);
+}
+function updateIndexProgress(value,max,label){
+ const p=$("knowledgeProgress"),t=$("knowledgeProgressText");
+ if(p){if(String(label||"").startsWith("Scanning")){p.removeAttribute("value");}else{p.max=Math.max(1,max||1);p.value=Math.max(0,Math.min(p.max,value||0));}}
+ if(t)t.textContent=label||"";
+ updateIndexButton();
+}
+function withTimeout(promise,ms,label){
+ let timer;return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error(label+" timed out after "+Math.round(ms/1000)+" seconds")),ms);})]).finally(()=>clearTimeout(timer));
+}
+async function runKnowledgeIndexPass(showMessage=true){
+ indexing=true;indexCancel=false;const statusEl=$("knowledgeStatus");const started=performance.now();
+ let processed=0,skipped=0,failed=[],scanErrors=[],fresh=[],candidatePaths=new Set(),failedPaths=new Set(),completePrefixes=[];
+ updateIndexProgress(0,1,"Preparing workspace scan…");
+ try{
+  await ensurePermission(S.root,"read");
+  statusEl.textContent="Scanning knowledge/, data/ and projects/…";
+  const roots=[];
+  for(const folderName of ["knowledge","data","projects"]){
+   if(indexCancel)break;
+   try{
+    const dir=await S.root.getDirectoryHandle(folderName,{create:false});
+    const result=await collectDocumentRecords(dir,folderName+"/",skip,(visited,count,path)=>{updateIndexProgress(count,Math.max(count,1),"Scanning "+folderName+"/ — "+visited+" entries; "+count+" documents found; "+path);});
+    roots.push({prefix:folderName+"/",...result});
+   }catch(e){if(e.name!=="NotFoundError")scanErrors.push(folderName+": "+(e.name?e.name+" — ":"")+(e.message||e));}
+   await yieldUI();
+  }
+  for(let i=0;i<S.knowledgeRoots.length;i++){
+   if(indexCancel)break;
+   const folder=S.knowledgeRoots[i];
+   try{
+    await ensurePermission(folder,"read");let duplicate=false;
+    const safeName=String(folder.name||"reference").replace(/[^a-z0-9._-]+/gi,"_");
+    const externalPrefix="@"+safeName+(i?"_"+i:"")+"/";
+    for(const folderName of ["knowledge","data","projects"]){
+     try{
+      const existing=await S.root.getDirectoryHandle(folderName,{create:false});
+      if(typeof folder.isSameEntry==="function"&&await folder.isSameEntry(existing)){duplicate=true;break;}
+      // Older Bare Browser builds may not implement isSameEntry(). A same-named
+      // selected child folder is already scanned through the workspace root.
+      if(String(folder.name).toLowerCase()===folderName){duplicate=true;break;}
+     }catch(_){}
+    }
+    if(duplicate){completePrefixes.push(externalPrefix);continue;}
+    const result=await collectDocumentRecords(folder,externalPrefix,skip,(visited,count,path)=>{updateIndexProgress(count,Math.max(count,1),"Scanning external folder "+folder.name+" — "+visited+" entries; "+count+" documents found; "+path);});
+    roots.push({prefix:externalPrefix,...result});
+   }catch(e){scanErrors.push("External folder "+(folder.name||i)+": "+(e.name?e.name+" — ":"")+(e.message||e));}
+   await yieldUI();
+  }
+  if(indexCancel){statusEl.textContent="Indexing stopped during folder scan. The previous index was preserved.";updateIndexProgress(0,1,"Stopped during folder scan; previous index unchanged.");return;}
+  const unique=new Map();
+  for(const root of roots){
+   if(root.folderErrors.length)scanErrors.push(...root.folderErrors.slice(0,10).map(x=>root.prefix+x));
+   else if(!root.limited)completePrefixes.push(root.prefix);
+   for(const rec of root.records)unique.set(rec.path,rec);
+  }
+  const docs=[...unique.values()].filter(x=>KNOWLEDGE_EXT.test(x.name)).slice(0,MAX_KNOWLEDGE_FILES);
+  docs.forEach(x=>candidatePaths.add(x.path));
+  updateIndexProgress(0,docs.length||1,"Found "+docs.length+" documents. Starting extraction…");
+  for(let i=0;i<docs.length;i++){
+   if(indexCancel){for(let j=i;j<docs.length;j++)failedPaths.add(docs[j].path);break;}
+   const rec=docs[i];
+   statusEl.textContent="Indexing "+(i+1)+" / "+docs.length+": "+rec.path;
+   updateIndexProgress(i,docs.length||1,(i+1)+" / "+docs.length+" • "+processed+" processed • "+skipped+" skipped • "+rec.path);
+   try{
+    const task=(async()=>{
+     let f=null,lastError=null;
+     // Android Chromium file handles can become stale after directory enumeration.
+     // Re-resolve the path from the granted root instead of trusting the old handle.
+     for(let attempt=0;attempt<3;attempt++){
+      try{
+       await ensurePermission(rec.root,"read",false);
+       const freshHandle=await resolveFileHandle(rec.root,rec.relativePath,false);
+       f=await freshHandle.getFile();
+       break;
+      }catch(readError){
+       lastError=readError;
+       if(attempt===2||!(readError?.name==="NotReadableError"||readError?.name==="NotFoundError"||readError?.name==="InvalidStateError"))throw readError;
+       await new Promise(resolve=>setTimeout(resolve,250*(attempt+1)));
+      }
+     }
+     if(!f)throw lastError||new Error("Could not reacquire file");
+     if(f.size>MAX_KNOWLEDGE_FILE_BYTES)throw new Error("File exceeds 12 MB indexing limit");
+     const pages=await extractDocument(f,rec.path);return makeChunks(rec.path,pages);
+    })();
+    const chunks=await withTimeout(task,FILE_TIMEOUT_MS,rec.path);
+    fresh.push(...chunks);processed++;
+   }catch(e){skipped++;failedPaths.add(rec.path);if(failed.length<20)failed.push(rec.path+": "+(e.name?e.name+" — ":"")+(e.message||e));}
+   updateIndexProgress(i+1,docs.length||1,(i+1)+" / "+docs.length+" • "+processed+" processed • "+skipped+" skipped");
+   await yieldUI();
+  }
+  // Replace chunks for successfully read files; preserve old passages for failed files and
+  // preserve entire folders whose traversal was incomplete. Remove stale chunks for deleted files.
+  const oldIndex=knowledgeIndex.slice();
+  const retained=oldIndex.filter(x=>{
+   const source=String(x.source||"");
+   if(failedPaths.has(source))return true;
+   if(candidatePaths.has(source))return false; // refreshed successfully (even if it yielded zero text)
+   if(completePrefixes.some(prefix=>source.startsWith(prefix)))return false; // deleted from a fully scanned folder
+   return true;
+  });
+  const merged=new Map();
+  for(const x of retained)merged.set([x.source,x.page||"",x.text].join("|"),x);
+  for(const x of fresh)merged.set([x.source,x.page||"",x.text].join("|"),x);
+  const nextIndex=[...merged.values()];
+  knowledgeIndex=nextIndex;
+  try{await persistKnowledgeIndex();}catch(e){knowledgeIndex=oldIndex;throw new Error("Could not save indexes/"+INDEX_NAME+": "+(e.message||e));}
+  updateKnowledgeUI();
+  const seconds=((performance.now()-started)/1000).toFixed(1);
+  const cancelled=indexCancel;
+  const summary=(cancelled?"Indexing stopped safely.":"Index complete.")+" Found "+docs.length+" documents; processed "+processed+"; added "+fresh.length+" chunks; searchable chunks "+knowledgeIndex.length+"; skipped "+skipped+". Time: "+seconds+" s."+(scanErrors.length?" Folder issues: "+scanErrors.length+"; first: "+scanErrors[0]:"")+(failed.length?" First file issue: "+failed[0]:"")+(roots.some(x=>x.limited)?" Scan limit reached ("+MAX_KNOWLEDGE_FILES+" files per root).":"");
+  statusEl.textContent=summary;
+  updateIndexProgress(docs.length?Math.min(processed+skipped,docs.length):1,docs.length||1,summary);
+  if(showMessage)status("Knowledge index: "+processed+" files processed, "+fresh.length+" chunks added.");
+ }catch(e){
+  const msg=(e.name?e.name+" — ":"")+(e.message||e);
+  statusEl.textContent="Indexing failed: "+msg+". Reconnect the workspace and grant read permission, then retry.";
+  updateIndexProgress(0,1,"Indexing failed: "+msg);
+  if(showMessage)status("Knowledge indexing failed: "+msg);
+ }finally{
+  indexing=false;updateIndexButton();
+ }
+}
+let indexPromise=null,indexRequested=false,indexCancel=false,indexing=false;
+async function refreshKnowledgeIndex(showMessage=true){
+ if(!S.root){$("knowledgeStatus").textContent="Connect the KAMA workspace before indexing.";return;}
+ await ensureKnowledgeLoaded();
+ indexRequested=true;
+ if(indexPromise){const active=indexPromise;await active;if(indexRequested)return refreshKnowledgeIndex(showMessage);return;}
+ const task=(async()=>{while(indexRequested){indexRequested=false;await runKnowledgeIndexPass(showMessage);}})();
+ indexPromise=task;
+ try{await task;}finally{if(indexPromise===task)indexPromise=null;if(indexRequested)void refreshKnowledgeIndex(true);}
+}
+function stopKnowledgeIndex(){if(!indexing)return;indexCancel=true;indexRequested=false;$("knowledgeStatus").textContent="Stop requested. The current file operation will finish before indexing stops…";updateIndexProgress(0,1,"Stop requested; waiting for the current safe file boundary…");}
+function retrieveScore(q,text){const terms=[...new Set(String(q).toLowerCase().match(/[a-z0-9_]{2,}/g)||[])];if(!terms.length)return 0;const hay=text.toLowerCase();let score=0;for(const t of terms){const re=new RegExp("\\b"+t+"\\b","g");const hits=hay.match(re);if(hits)score+=Math.min(hits.length,5)*(t.length>5?2:1);}const phrase=String(q).toLowerCase().trim();if(phrase.length>5&&hay.includes(phrase))score+=12;return score;}
+async function retrieveKnowledge(q,limit=5){await ensureKnowledgeLoaded();const scored=knowledgeIndex.map(x=>({x,score:retrieveScore(q,x.text)})).filter(x=>x.score>0).sort((a,b)=>b.score-a.score).slice(0,limit);const sources=[];const context=scored.map((v,i)=>{const source="[K"+(i+1)+"] "+v.x.source+(v.x.page?" (page/sheet "+v.x.page+")":"");sources.push({source:v.x.source+(v.x.page?" — page/sheet "+v.x.page:"")});return source+"\n"+v.x.text}).join("\n\n---\n\n");return {context,sources};}
+async function searchKnowledge(){const q=$("knowledgeQuery").value.trim(),box=$("knowledgeResults");box.innerHTML="";if(!q){box.textContent="Enter a search query.";return;}const r=await retrieveKnowledge(q,10);if(!r.sources.length){box.textContent="No matching passages. Build or refresh the index first.";return;}const scored=knowledgeIndex.map(x=>({x,score:retrieveScore(q,x.text)})).filter(x=>x.score>0).sort((a,b)=>b.score-a.score).slice(0,10);for(const v of scored){const d=document.createElement("div");d.className="search-hit";d.textContent=v.x.source+(v.x.page?" — page/sheet "+v.x.page:"")+"\n"+v.x.text.slice(0,500);box.appendChild(d)}}
+
+async function readFileRobust(file){
+ const errs=[];
+ try{return await file.arrayBuffer();}catch(e){errs.push("arrayBuffer:"+(e&&e.name))}
+ try{return await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=()=>rej(r.error||new Error("FileReader failed"));r.readAsArrayBuffer(file)});}catch(e){errs.push("FileReader:"+(e&&e.name))}
+ await new Promise(r=>setTimeout(r,400));
+ try{return await file.slice(0,file.size).arrayBuffer();}catch(e){errs.push("slice-retry:"+(e&&e.name))}
+ const err=new Error("browser could not read file ("+errs.join(", ")+"); size="+file.size);err.name="NotReadableError";throw err;
+}
+async function indexItems(items,o){
+ await ensureKnowledgeLoaded();
+ const started=performance.now();let processed=0,skipped=0,added=0;const failed=[];
+ indexing=true;indexCancel=false;
+ try{
+  updateIndexProgress(0,items.length,"Preparing "+items.length+" supported document(s)…");
+  if(!items.length){const m="Received "+o.total+" file(s), but none use a supported format.";$("knowledgeStatus").textContent=m;updateIndexProgress(1,1,m);return;}
+  for(let i=0;i<items.length;i++){
+   if(indexCancel){skipped+=items.length-i;break;}
+   const it=items[i],source="@import/"+it.rel;
+   $("knowledgeStatus").textContent="Indexing "+(i+1)+" / "+items.length+": "+it.rel;
+   updateIndexProgress(i,items.length,(i+1)+" / "+items.length+" • reading "+it.rel);
+   try{
+    const buf=await withTimeout(it.get(),FILE_TIMEOUT_MS,it.rel);
+    if(buf.byteLength>MAX_KNOWLEDGE_FILE_BYTES)throw new Error("File exceeds 12 MB indexing limit.");
+    const snap=new File([buf],it.rel.split("/").pop(),{type:"application/octet-stream"});
+    const pages=await withTimeout(extractDocument(snap,source),FILE_TIMEOUT_MS,it.rel);
+    const chunks=makeChunks(source,pages);
+    if(!chunks.length)throw new Error("No extractable text.");
+    const previous=knowledgeIndex;
+    knowledgeIndex=knowledgeIndex.filter(x=>x.source!==source).concat(chunks);
+    try{await persistKnowledgeIndex();}
+    catch(saveError){knowledgeIndex=previous;throw new Error("Could not save this document to the local index: "+(saveError.message||saveError));}
+    processed++;added+=chunks.length;
+   }catch(e){skipped++;failed.push(it.rel+": "+(e&&e.name?e.name+" — ":"")+((e&&e.message)||e));}
+   updateKnowledgeUI();
+   updateIndexProgress(i+1,items.length,(i+1)+" / "+items.length+" • "+processed+" indexed • "+skipped+" skipped");
+   await yieldUI();
+  }
+  if(processed)await persistKnowledgeIndex();
+  const seconds=((performance.now()-started)/1000).toFixed(1);
+  const allBlocked=!processed&&failed.length&&failed.every(x=>x.includes("NotReadableError"));
+  const summary=o.label+(indexCancel?" stopped":" complete")+". Received "+o.total+" files; supported "+(items.length+(o.limitExcluded||0))+"; indexed "+processed+"; added "+added+" chunks; failed/skipped "+skipped+"; unsupported type "+(o.excluded||0)+"; over file-count limit "+(o.limitExcluded||0)+". Time: "+seconds+" s."+(failed.length?" First issue: "+failed[0]:"")+(allBlocked?" The browser blocked reading the selected folder. Reconnect it or choose a folder in a browser that supports folder imports.":"");
+  $("knowledgeStatus").textContent=summary;updateIndexProgress(Math.max(1,processed+skipped),items.length,summary);
+  const log=$("kbFailLog");if(log)log.textContent=failed.length?failed.join("\n"):"No failures.";
+  const box=$("kbFailBox");if(box&&failed.length)box.open=true;
+  if(processed)status("Indexed "+processed+" document(s).");
+ }catch(e){
+  $("knowledgeStatus").textContent="Import failed: "+(e&&e.name?e.name+" — ":"")+((e&&e.message)||e);
+ }finally{indexing=false;indexCancel=false;updateIndexButton();}
+}
+async function importKnowledgeFiles(fileList){
+ if(!S.root){$("knowledgeStatus").textContent="Connect the KAMA workspace first. Imported documents are saved in indexes/kama-knowledge-index.json.";return;}
+ const selected=[...(fileList||[])];if(!selected.length){$("knowledgeStatus").textContent="The browser returned no files. Choose a folder with supported documents and allow access.";return;}
+ if(!selected.some(f=>String(f.webkitRelativePath||"").includes("/"))){$("knowledgeStatus").textContent="The browser did not provide folder paths. Choose the folder again or use a browser that supports folder imports.";return;}
+ if(indexing){$("knowledgeStatus").textContent="Wait for the current indexing operation to finish, then import.";return;}
+ const supported=selected.filter(f=>KNOWLEDGE_EXT.test(f.name||f.webkitRelativePath||""));
+ const files=supported.slice(0,MAX_KNOWLEDGE_FILES);
+ const items=files.map(f=>({rel:(f.webkitRelativePath||f.name).replace(/^\/+/,""),get:()=>readFileRobust(f)}));
+ await indexItems(items,{total:selected.length,excluded:selected.length-supported.length,limitExcluded:supported.length-files.length,label:"Folder import"});
+ $("knowledgeFolderPicker").value="";
+}
+window.refreshKnowledgeIndex=refreshKnowledgeIndex;window.retrieveKnowledge=retrieveKnowledge;
+document.querySelector('.tab[data-v="knowledge"]')?.addEventListener("click",()=>{void ensureKnowledgeLoaded();});
+$("choose").onclick=connectWorkspace;$("reconnectWorkspace").onclick=connectWorkspace;$("saveFile").onclick=saveFile;$("searchProject").onclick=searchProject;$("askProject").onclick=askProject;$("askFile").onclick=()=>{if(!S.active)return;$("projectQuestion").value="Analyze the selected file: "+S.active+". Explain its purpose, structure, important logic, dependencies and potential issues.";askProject();};
+$("importKnowledgeFolder").onclick=()=>$("knowledgeFolderPicker").click();$("knowledgeFolderPicker").addEventListener("change",e=>importKnowledgeFiles(e.target.files));$("indexKnowledge").onclick=()=>indexing?stopKnowledgeIndex():refreshKnowledgeIndex(true);$("searchKnowledge").onclick=searchKnowledge;$("knowledgeQuery").addEventListener("keydown",e=>{if(e.key==="Enter")searchKnowledge()});
+setTimeout(restoreWorkspace,150);
+})();
+</script></body>
+</html>

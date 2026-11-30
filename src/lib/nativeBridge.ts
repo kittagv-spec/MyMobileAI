@@ -1,0 +1,58 @@
+// Shared bridge contract between the web bundle and the Android WebView host.
+// Keeping this file free of React/browser-only imports lets both the UI hooks
+// and the inference layer use it safely.
+
+export interface KittaNativeInferenceBridge {
+  /** True when a native (non-WebGPU) inference backend is bundled and ready. */
+  isNativeInferenceAvailable?: () => boolean;
+  /** Load a model into the native backend. Returns false when unsupported. */
+  loadNativeModel?: (modelId: string, contextLimit: number) => boolean;
+  unloadNativeModel?: () => void;
+  /** Start a streaming generation. Tokens arrive via __kittaOnNativeToken. */
+  generateNative?: (requestJson: string) => boolean;
+  interruptNativeGeneration?: () => void;
+}
+
+export interface KittaAndroidBridge extends KittaNativeInferenceBridge {
+  isNativeApp?: () => boolean;
+  pickFolder?: (purpose: string) => void;
+  restoreSavedFolder?: () => void;
+  saveFile?: (relativePath: string, content: string) => boolean;
+  /**
+   * Synchronous native web search (Wikipedia + DuckDuckGo over HTTPS).
+   * Returns a JSON string: {provider, answer, results:[{title,url,snippet}]}
+   * or {error: string} on failure. Runs on the WebView JavaBridge thread.
+   */
+  webSearchJson?: (query: string, maxResults: number) => string;
+  /**
+   * On-demand read of a lazily-scanned workspace file. Returns a JSON string:
+   * {path, size, encoding: 'utf8'|'base64', content} or {error: string}.
+   */
+  readWorkspaceFile?: (relativePath: string) => string;
+}
+
+export function getKittaAndroidBridge(): KittaAndroidBridge | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {KittaAndroid?: KittaAndroidBridge};
+  return win.KittaAndroid || null;
+}
+
+export function isRunningInsideNativeApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = getKittaAndroidBridge();
+  if (bridge?.isNativeApp?.()) return true;
+  if (window.location.hostname === 'kitta.local') return true;
+  const ua = window.navigator.userAgent || '';
+  if (/\bwv\b/i.test(ua) && /android/i.test(ua)) return true;
+  return false;
+}
+
+export function isNativeInferenceAvailable(): boolean {
+  const bridge = getKittaAndroidBridge();
+  if (!bridge?.isNativeInferenceAvailable) return false;
+  try {
+    return Boolean(bridge.isNativeInferenceAvailable());
+  } catch {
+    return false;
+  }
+}

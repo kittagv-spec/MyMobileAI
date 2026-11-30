@@ -14,8 +14,6 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import {getKittaAndroidBridge} from '../hooks/usePWAInstall';
-import {buildChatExportFilename, formatSessionAsMarkdown, sanitizeHttpUrl} from '../lib/tools';
 import type {ChatMessage, ChatSession, WebSource} from '../types';
 import {MarkdownMessage} from './MarkdownMessage';
 
@@ -88,37 +86,32 @@ const SourcesAccordion: React.FC<{sources: WebSource[]}> = ({sources}) => {
       {open && (
         <div className="mt-2 space-y-2.5">
           {sources.map((src, idx) => {
-            const safeUrl = sanitizeHttpUrl(src.url);
+            // Only allow http(s) links — upstream providers could return
+            // javascript:/data: URLs which would be an XSS vector.
+            const safeHref = /^https?:\/\//i.test(src.url) ? src.url : '#';
             return (
-              <div
-                key={`${src.url}-${idx}`}
-                className="text-xs p-2.5 rounded-xl bg-slate-50 dark:bg-[#0D1016] border border-slate-200/80 dark:border-slate-800/80"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  {safeUrl ? (
-                    <a
-                      href={safeUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-medium text-slate-900 dark:text-slate-100 hover:text-teal-700 dark:hover:text-teal-400 inline-flex items-center gap-1.5 leading-snug"
-                    >
-                      <span className="font-mono text-teal-700 dark:text-teal-400">[W{idx + 1}]</span>
-                      <span>{src.title}</span>
-                      <ExternalLink className="w-3 h-3 shrink-0 opacity-60" />
-                    </a>
-                  ) : (
-                    <span className="font-medium text-slate-900 dark:text-slate-100 inline-flex items-center gap-1.5 leading-snug">
-                      <span className="font-mono text-teal-700 dark:text-teal-400">[W{idx + 1}]</span>
-                      <span>{src.title}</span>
-                    </span>
-                  )}
-                </div>
-                {src.content && (
-                  <p className="mt-1 text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
-                    {src.content}
-                  </p>
-                )}
+            <div
+              key={`${src.url}-${idx}`}
+              className="text-xs p-2.5 rounded-xl bg-slate-50 dark:bg-[#0D1016] border border-slate-200/80 dark:border-slate-800/80"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <a
+                  href={safeHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-medium text-slate-900 dark:text-slate-100 hover:text-teal-700 dark:hover:text-teal-400 inline-flex items-center gap-1.5 leading-snug"
+                >
+                  <span className="font-mono text-teal-700 dark:text-teal-400">[W{idx + 1}]</span>
+                  <span>{src.title}</span>
+                  <ExternalLink className="w-3 h-3 shrink-0 opacity-60" />
+                </a>
               </div>
+              {src.content && (
+                <p className="mt-1 text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
+                  {src.content}
+                </p>
+              )}
+            </div>
             );
           })}
         </div>
@@ -190,25 +183,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const handleDownloadChatMarkdown = () => {
-    if (!activeSession.messages.length) return;
-    const markdown = formatSessionAsMarkdown(activeSession);
-    const filename = buildChatExportFilename(activeSession);
-    const bridge = getKittaAndroidBridge();
-    if (bridge?.saveExportedFile?.(filename, 'text/markdown', markdown)) {
-      return;
-    }
-    const blob = new Blob([markdown], {type: 'text/markdown;charset=utf-8'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
   const handleExportSession = () => {
     const blob = new Blob([JSON.stringify(activeSession, null, 2)], {type: 'application/json'});
     const url = URL.createObjectURL(blob);
@@ -242,29 +216,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={handleDownloadChatMarkdown}
-              disabled={activeSession.messages.length === 0}
-              title="Download conversation history as Markdown (.md)"
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">Download Chat</span>
-            </button>
-            <button
-              type="button"
               onClick={onNewChat}
               disabled={isGenerating}
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
             >
-              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <Plus className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">New chat</span>
             </button>
             <button
               type="button"
               onClick={() => onSetHistoryOpen(!historyOpen)}
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             >
-              <History className="w-3.5 h-3.5 shrink-0" />
+              <History className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">History</span>
               <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                 ({sessions.length})
@@ -448,11 +412,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 type="button"
                 aria-pressed={webEnabled}
                 onClick={onToggleWeb}
-                title={
-                  webEnabled
-                    ? 'Web Search is ON for messages (use /local to skip)'
-                    : 'Web Search is OFF (use /web to search)'
-                }
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 border ${
                   webEnabled
                     ? 'bg-teal-700 text-white border-teal-700 dark:bg-teal-600 dark:border-teal-600'
@@ -460,7 +419,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 }`}
               >
                 <Globe className="w-3.5 h-3.5" />
-                <span>{webEnabled ? 'Web Search: ON' : 'Web Search: OFF'}</span>
+                <span>Web Search</span>
               </button>
 
               <button
@@ -555,7 +514,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   onNewChat();
                   onSetHistoryOpen(false);
                 }}
-                className="w-full min-h-[44px] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-sm font-medium inline-flex items-center justify-center gap-2 hover:opacity-90 disabled:opacity-40 transition-opacity"
+                className="w-full min-h-[44px] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-sm font-medium inline-flex items-center justify-center gap-2 hover:opacity-90 transition-opacity disabled:opacity-40"
               >
                 <Plus className="w-4 h-4" />
                 <span>Start New Chat</span>
@@ -576,7 +535,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   >
                     <button
                       type="button"
-                      disabled={isGenerating && !isActive}
+                      disabled={isGenerating}
                       onClick={() => {
                         onSelectSession(s.id);
                         onSetHistoryOpen(false);
@@ -598,7 +557,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         disabled={isGenerating}
                         onClick={() => onDeleteSession(s.id)}
                         aria-label="Delete session"
-                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-30"
+                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-40"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>

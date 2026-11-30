@@ -6,6 +6,8 @@ export interface WebSource {
   title: string;
   url: string;
   content: string;
+  publishedAt?: string;
+  provider?: string;
 }
 
 export interface KnowledgeHit {
@@ -43,19 +45,23 @@ export interface GenerationSettings {
   contextLimit: number;
 }
 
-export type WebSearchPortal =
-  | 'auto'
-  | 'tavily'
-  | 'serper'
-  | 'brave'
-  | 'searxng'
-  | 'public-web';
+export type WebSearchProviderId = 'auto' | 'tavily' | 'serper' | 'brave' | 'searxng' | 'public-web';
+export type SearchBackendId = Exclude<WebSearchProviderId, 'auto'>;
+
+export interface WebSearchProviderSettings {
+  enabled: boolean;
+  apiKey: string;
+  endpoint: string;
+}
 
 export interface WebSearchSettings {
-  portal: WebSearchPortal;
-  proxyBaseUrl: string;
+  /** Master switch — when false, no search executes at any entry point. */
+  enabled: boolean;
   topic: 'general' | 'news' | 'finance';
   depth: 'basic' | 'advanced';
+  /** 'auto' = priority fallback chain; otherwise pin a single provider. */
+  provider: WebSearchProviderId;
+  providers: Record<SearchBackendId, WebSearchProviderSettings>;
 }
 
 export interface ModelCatalogItem {
@@ -77,19 +83,6 @@ export interface LocalModelPackage {
   fileCount?: number;
 }
 
-export type WorkspaceModelsDiscoveryStatus =
-  | 'disconnected'
-  | 'populated'
-  | 'empty'
-  | 'missing'
-  | 'error';
-
-export interface WorkspaceModelsDiscovery {
-  status: WorkspaceModelsDiscoveryStatus;
-  packages: LocalModelPackage[];
-  message?: string;
-}
-
 export interface WorkspaceFile {
   path: string;
   name: string;
@@ -97,13 +90,8 @@ export interface WorkspaceFile {
   size: number;
   updatedAt: string;
   origin: 'vault' | 'fs-handle';
-  readOnly?: boolean;
-  needsRead?: boolean;
-}
-
-export interface WorkspaceSubfolder {
-  name: string;
-  docId: string;
+  /** Android SAF lazy entry — content is read on demand via readWorkspaceFile. */
+  lazy?: boolean;
 }
 
 export interface KnowledgeChunk {
@@ -115,25 +103,19 @@ export interface KnowledgeChunk {
   indexedAt: string;
 }
 
-export type IndexingStatus = 'idle' | 'running' | 'complete' | 'partial' | 'cancelled' | 'error';
-
 export interface IndexingProgress {
   active: boolean;
   current: number;
   total: number;
   label: string;
   errors: string[];
-  status?: IndexingStatus;
-  discovered?: number;
-  indexed?: number;
-  failed?: number;
-  skipped?: number;
-  truncated?: boolean;
 }
 
 export interface RuntimeDiagnostics {
   platform: 'iOS' | 'Android' | 'Desktop';
   webGpuAvailable: boolean;
+  webGpuInitStatus?: 'available' | 'not-available' | 'adapter-failure' | 'unavailable';
+  nativeInferenceAvailable: boolean;
   gpuAdapter: string;
   secureContext: boolean;
   fsAccessSupported: boolean;
@@ -142,5 +124,4 @@ export interface RuntimeDiagnostics {
   storageUsedMB: number | null;
   storageQuotaMB: number | null;
   webSearchProvider: string;
-  availablePortals?: string[];
 }

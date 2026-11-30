@@ -1,39 +1,12 @@
 import {useEffect, useState} from 'react';
+import {getKittaAndroidBridge, isRunningInsideNativeApp} from '../lib/nativeBridge';
+
+export type {KittaAndroidBridge} from '../lib/nativeBridge';
+export {getKittaAndroidBridge, isRunningInsideNativeApp} from '../lib/nativeBridge';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{outcome: 'accepted' | 'dismissed'; platform: string}>;
-}
-
-export interface KittaAndroidBridge {
-  isNativeApp?: () => boolean;
-  pickFolder?: (purpose: string) => void;
-  restoreSavedFolder?: () => void;
-  restoreSavedKnowledgeFolder?: () => void;
-  openSubfolder?: (docId: string) => void;
-  disconnectFolder?: () => void;
-  takePendingFolderResult?: () => string | null;
-  readFolderFile?: (relativePath: string) => string;
-  readWorkspaceFile?: (relativePath: string) => string;
-  scanWorkspaceModelsJson?: () => string;
-  saveFile?: (relativePath: string, content: string) => boolean;
-  webSearchJson?: (query: string) => string;
-  saveExportedFile?: (fileName: string, mimeType: string, content: string) => boolean;
-}
-
-export function getKittaAndroidBridge(): KittaAndroidBridge | null {
-  const win = window as unknown as {KittaAndroid?: KittaAndroidBridge};
-  return win.KittaAndroid || null;
-}
-
-export function isRunningInsideNativeApp(): boolean {
-  if (typeof window === 'undefined') return false;
-  const bridge = getKittaAndroidBridge();
-  if (bridge?.isNativeApp?.()) return true;
-  if (window.location.hostname === 'kitta.local') return true;
-  const ua = window.navigator.userAgent || '';
-  if (/\bwv\b/i.test(ua) && /android/i.test(ua)) return true;
-  return false;
 }
 
 export function usePWAInstall() {

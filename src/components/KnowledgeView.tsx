@@ -148,40 +148,6 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
           </div>
         )}
 
-        {/* Indexing Outcome Banner (Complete / Partial / Truncated / Cancelled / Storage Error) */}
-        {!indexing.active && indexing.label && (
-          <div
-            className={`p-4 rounded-2xl border text-xs ${
-              indexing.status === 'error'
-                ? 'bg-rose-50/80 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900/60 text-rose-900 dark:text-rose-200'
-                : indexing.status === 'cancelled' ||
-                    indexing.status === 'partial' ||
-                    indexing.truncated
-                  ? 'bg-amber-50/80 dark:bg-amber-950/25 border-amber-200 dark:border-amber-900/60 text-amber-900 dark:text-amber-200'
-                  : 'bg-teal-50/70 dark:bg-teal-950/25 border-teal-200 dark:border-teal-900/50 text-teal-900 dark:text-teal-200'
-            }`}
-          >
-            <div className="font-semibold">{indexing.label}</div>
-            {(indexing.total > 0 ||
-              typeof indexing.discovered === 'number' ||
-              typeof indexing.indexed === 'number') && (
-              <div className="mt-1 opacity-85 tabular-nums">
-                Processed {indexing.current} / {indexing.total}
-                {typeof indexing.discovered === 'number' && indexing.discovered > indexing.total
-                  ? ` (${indexing.discovered} discovered)`
-                  : ''}
-                {typeof indexing.indexed === 'number' ? ` · ${indexing.indexed} indexed` : ''}
-                {typeof indexing.skipped === 'number' && indexing.skipped > 0
-                  ? ` · ${indexing.skipped} skipped`
-                  : ''}
-                {typeof indexing.failed === 'number' && indexing.failed > 0
-                  ? ` · ${indexing.failed} failed`
-                  : ''}
-              </div>
-            )}
-          </div>
-        )}
-
         {/* Import Warnings / Errors Disclosure */}
         {indexing.errors.length > 0 && (
           <div className="p-4 rounded-2xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50">
@@ -193,9 +159,8 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
               <span className="inline-flex items-center gap-2">
                 <AlertCircle className="w-4 h-4" />
                 <span>
-                  {indexing.status === 'error'
-                    ? `${indexing.errors.length} indexing or storage ${indexing.errors.length === 1 ? 'issue' : 'issues'}`
-                    : `${indexing.errors.length} skipped, truncated, or unreadable ${indexing.errors.length === 1 ? 'item' : 'items'}`}
+                  {indexing.errors.length} skipped or unreadable{' '}
+                  {indexing.errors.length === 1 ? 'file' : 'files'}
                 </span>
               </span>
               <span>{showErrors ? 'Hide details' : 'View details'}</span>
@@ -276,13 +241,17 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
           <div className="space-y-4">
             <div className="p-5 rounded-2xl bg-white dark:bg-[#14171F] border border-slate-200/90 dark:border-slate-800 space-y-3">
               <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                LiteParse Local Document Search
+                LiteParse On-Device Engine
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Runs exclusively for local document search: extracts structured text from{' '}
-                <strong>PDF, DOCX, XLSX, Markdown, HTML, CSV, JSON</strong>, and code with full
-                Unicode NFC normalization so Kannada (ಒತ್ತಕ್ಷರ) and Devanagari (संयुक्ताक्षर) stay
-                intact, while leaving your <strong>Files</strong> editor raw and never touching web search.
+                Extracts structured text from <strong>PDF, DOCX, XLSX, Markdown, HTML, CSV, JSON</strong>,
+                and source code with full Unicode NFC normalization so Kannada (ಒತ್ತಕ್ಷರ) and
+                Devanagari (संयुक्ताक्षर) stay intact.
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Uses browser-provided File objects directly, preventing Android directory-handle{' '}
+                <code className="font-mono">NotReadableError</code> failures and working natively on
+                iOS Safari.
               </p>
             </div>
 

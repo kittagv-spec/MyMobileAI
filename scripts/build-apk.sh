@@ -7,27 +7,38 @@ BUILD_TOOLS="$SDK_DIR/build-tools/34.0.0"
 PLATFORM_JAR="$SDK_DIR/platforms/android-34/android.jar"
 WORK_DIR="/tmp/kitta-apk-build"
 
-if [ ! -f "$PLATFORM_JAR" ] || [ ! -x "$BUILD_TOOLS/aapt2" ]; then
+if [ ! -f "$PLATFORM_JAR" ] || { [ ! -f "$BUILD_TOOLS/aapt2" ] && [ ! -f "$BUILD_TOOLS/aapt2.exe" ]; }; then
   echo "Android SDK 34 not found at $SDK_DIR" >&2
   exit 1
 fi
 
-if [ ! -f "$ROOT_DIR/dist/index.html" ]; then
-  echo "Web bundle not found at $ROOT_DIR/dist/index.html. Run 'npm run build' first." >&2
-  exit 1
-fi
+# Resolve build-tools binaries across platforms (.exe/.bat on Windows).
+bt() {
+  local name="$1"
+  for ext in "" ".exe" ".bat" ".cmd"; do
+    if [ -f "$BUILD_TOOLS/$name$ext" ]; then
+      printf '%s' "$BUILD_TOOLS/$name$ext"
+      return 0
+    fi
+  done
+  echo "Missing build-tools binary: $name" >&2
+  return 1
+}
+AAPT2="$(bt aapt2)"
+D8="$(bt d8)"
+ZIPALIGN="$(bt zipalign)"
+APKSIGNER="$(bt apksigner)"
 
-if ! command -v javac >/dev/null 2>&1; then
-  echo "JDK compiler 'javac' not found in PATH. Install OpenJDK 17+." >&2
+if [ ! -f "$ROOT_DIR/dist/index.html" ]; then
+  echo "dist/index.html not found — run 'npm run build' first." >&2
   exit 1
 fi
 
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR"/{res/mipmap-hdpi,res/mipmap-xhdpi,res/mipmap-xxhdpi,res/mipmap-xxxhdpi,res/values,gen,classes,dex,assets/www}
 
-# 1. Copy compiled web bundle into assets/www (excluding any AI Studio upload artifacts)
+# 1. Copy compiled web bundle into assets/www
 cp -r "$ROOT_DIR/dist/"* "$WORK_DIR/assets/www/"
-rm -rf "$WORK_DIR/assets/www/assets/aistudio"
 
 # 2. Copy Android resources and launcher icons
 cp "$ROOT_DIR/android-src/res/values/styles.xml" "$WORK_DIR/res/values/styles.xml"
@@ -36,6 +47,7 @@ cp "$ROOT_DIR/public/pwa-192x192.png" "$WORK_DIR/res/mipmap-xhdpi/ic_launcher.pn
 cp "$ROOT_DIR/public/pwa-512x512.png" "$WORK_DIR/res/mipmap-xxhdpi/ic_launcher.png"
 cp "$ROOT_DIR/public/pwa-512x512.png" "$WORK_DIR/res/mipmap-xxxhdpi/ic_launcher.png"
 
+# javac (not just java) is required for the optional icon resize step.
 if command -v javac >/dev/null 2>&1 && [ -f "$ROOT_DIR/src/assets/images/kitta_mobile_ai_icon.jpg" ]; then
   cat > "$WORK_DIR/ResizeIcon.java" <<'EOF'
 import java.awt.*;
@@ -70,8 +82,8 @@ EOF
 fi
 
 # 3. Compile Android resources with aapt2
-"$BUILD_TOOLS/aapt2" compile --dir "$WORK_DIR/res" -o "$WORK_DIR/compiled_res.zip"
-"$BUILD_TOOLS/aapt2" link \
+"$AAPT2" compile --dir "$WORK_DIR/res" -o "$WORK_DIR/compiled_res.zip"
+"$AAPT2" link \
   -o "$WORK_DIR/unsigned.apk" \
   -I "$PLATFORM_JAR" \
   --manifest "$ROOT_DIR/android-src/AndroidManifest.xml" \
@@ -86,60 +98,64 @@ javac -source 11 -target 11 \
   "$ROOT_DIR/android-src/src/ai/kitta/mobile/MainActivity.java" \
   $(find "$WORK_DIR/gen" -name "*.java")
 
-"$BUILD_TOOLS/d8" \
+"$D8" \
   --min-api 26 \
   --lib "$PLATFORM_JAR" \
   --output "$WORK_DIR/dex" \
   $(find "$WORK_DIR/classes" -name "*.class")
 
-# 5. Package classes*.dex into APK and verify POSIX forward-slash entry paths before zipalign/apksigner
-(cd "$WORK_DIR/dex" && zip -q -u "$WORK_DIR/unsigned.apk" classes*.dex)
-if unzip -Z1 "$WORK_DIR/unsigned.apk" | grep -q '\\\\'; then
-  echo "ERROR: unsigned.apk contains Windows backslash entry paths!" >&2
-  exit 1
+# 5. Package all dex outputs into APK (classes.dex, classes2.dex, …)
+if command -v zip >/dev/null 2>&1; then
+  (cd "$WORK_DIR/dex" && zip -q -u "$WORK_DIR/unsigned.apk" classes*.dex)
+else
+  # Windows fallback: JDK jar produces a compatible zip archive.
+  (cd "$WORK_DIR/dex" && jar uf "$WORK_DIR/unsigned.apk" classes*.dex)
 fi
-unzip -Z1 "$WORK_DIR/unsigned.apk" | grep -qx 'assets/www/index.html'
+
+# 5b. aapt2 on Windows emits asset entries with '\' separators, which
+# Android's AssetManager cannot resolve — normalize them to '/' before
+# alignment and signing. No-op on Linux/macOS builds.
+PYTHON_BIN=""
+for candidate in python3 python py; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    PYTHON_BIN="$candidate"
+    break
+  fi
+done
+if [ -n "$PYTHON_BIN" ]; then
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/normalize-apk-paths.py" "$WORK_DIR/unsigned.apk"
+else
+  echo "warning: python not found — skipping APK entry-name normalization" >&2
+fi
 
 # 6. Zipalign on 4-byte boundary
-"$BUILD_TOOLS/zipalign" -f -p 4 "$WORK_DIR/unsigned.apk" "$WORK_DIR/aligned.apk"
+"$ZIPALIGN" -f -p 4 "$WORK_DIR/unsigned.apk" "$WORK_DIR/aligned.apk"
 
-# 7. Sign APK using configured persistent keystore (env vars) or a persistent local debug keystore (gitignored via *.keystore)
-KEYSTORE="${KITTA_KEYSTORE_PATH:-${KITTA_KEYSTORE:-$ROOT_DIR/.kitta-debug.keystore}}"
-KEYSTORE_PASS="${KITTA_KEYSTORE_PASS:-kittamobileai}"
-KEY_PASS="${KITTA_KEY_PASS:-$KEYSTORE_PASS}"
-KEY_ALIAS="${KITTA_KEY_ALIAS:-kitta}"
-
+# 7. Sign APK. A persistent keystore is used by default so upgrades install
+# cleanly; override with KITTA_KEYSTORE to point at a release key.
+KEYSTORE="${KITTA_KEYSTORE:-$HOME/.kitta-release.keystore}"
 if [ ! -f "$KEYSTORE" ]; then
-  if [ -n "${KITTA_KEYSTORE_PATH:-}${KITTA_KEYSTORE:-}" ]; then
-    echo "Configured keystore not found at $KEYSTORE" >&2
-    exit 1
-  fi
-  echo "Notice: Generating persistent local debug keystore at $KEYSTORE (gitignored). Set KITTA_KEYSTORE_PATH for release signing."
+  mkdir -p "$(dirname "$KEYSTORE")"
   keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
-    -storepass "$KEYSTORE_PASS" \
-    -alias "$KEY_ALIAS" \
-    -keypass "$KEY_PASS" \
+    -storepass kittamobileai \
+    -alias kitta \
+    -keypass kittamobileai \
     -keyalg RSA \
     -keysize 2048 \
     -validity 10000 \
     -dname "CN=Kitta Mobile AI, OU=Mobile, O=Kitta, L=Bengaluru, ST=KA, C=IN" >/dev/null 2>&1
 fi
 
-"$BUILD_TOOLS/apksigner" sign \
+"$APKSIGNER" sign \
   --v4-signing-enabled false \
   --ks "$KEYSTORE" \
-  --ks-pass "pass:$KEYSTORE_PASS" \
-  --key-pass "pass:$KEY_PASS" \
-  --ks-key-alias "$KEY_ALIAS" \
+  --ks-pass pass:kittamobileai \
+  --key-pass pass:kittamobileai \
+  --ks-key-alias kitta \
   --out "$ROOT_DIR/kitta-mobile-ai.apk" \
   "$WORK_DIR/aligned.apk"
 
-# 8. Verify APK signature and forward-slash entry paths
-"$BUILD_TOOLS/apksigner" verify --verbose "$ROOT_DIR/kitta-mobile-ai.apk"
-if unzip -Z1 "$ROOT_DIR/kitta-mobile-ai.apk" | grep -q '\\\\'; then
-  echo "ERROR: APK contains Windows backslash entry paths!" >&2
-  exit 1
-fi
-unzip -Z1 "$ROOT_DIR/kitta-mobile-ai.apk" | grep -qx 'assets/www/index.html'
+# 8. Verify APK signature
+"$APKSIGNER" verify --verbose "$ROOT_DIR/kitta-mobile-ai.apk"
 ls -lh "$ROOT_DIR/kitta-mobile-ai.apk"

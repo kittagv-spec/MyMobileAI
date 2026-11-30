@@ -15,3 +15,5 @@ tavily.env
 *.mobileprovision
 google-services.json
 GoogleService-Info.plist
+.devin/
+archive/
