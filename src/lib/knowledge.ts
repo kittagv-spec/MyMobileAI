@@ -200,7 +200,7 @@ export function answerKnowledgeInventoryQuestion(
 
   const asksInventory =
     /\b(inventory|catalogue|catalog)\b/i.test(q) ||
-    (/\b(list|show|display|enumerate|what(?:'s| is| are)|which|count|how many|find|get)\b/i.test(q) &&
+    (/\b(list|show|display|enumerate|what(?:'s| is| are)?|which|count|how many|find|get)\b/i.test(q) &&
       /\b(knowledge(?:\s*(?:base|index))?|kb|indexed|documents?|docs|files?|items?|sources?)\b/i.test(q) &&
       !/\b(summarize|explain|content of|about|inside|read)\b/i.test(q));
 
