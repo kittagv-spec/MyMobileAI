@@ -23,6 +23,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -46,6 +47,7 @@ public class MainActivity extends Activity {
     private static final String START_URL = "https://" + APP_HOST + "/";
     private static final int FILE_CHOOSER_REQ = 1001;
     private static final int FOLDER_PICKER_REQ = 1002;
+    private static final int NATIVE_MODEL_PICKER_REQ = 1003;
     private static final String PREFS_NAME = "kitta_mobile_prefs";
     private static final String KEY_WORKSPACE_TREE_URI = "workspace_tree_uri";
     private static final String KEY_KNOWLEDGE_TREE_URI = "knowledge_tree_uri";
@@ -58,11 +60,132 @@ public class MainActivity extends Activity {
     private static final long MAX_DELIVERY_BYTES = 64L * 1024L * 1024L;
     private static final long KNOWLEDGE_BATCH_BYTES = 2L * 1024L * 1024L;
     private static final int KNOWLEDGE_BATCH_FILES = 5;
-    // Standard mobile browser UA — Yahoo Finance and DuckDuckGo's HTML endpoint
+    // Standard mobile browser UA â€” Yahoo Finance and DuckDuckGo's HTML endpoint
     // reject the default HttpURLConnection agent.
     private static final String BROWSER_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+
+
+    // Idempotent initialization of Kitta's app-private storage.
+    // No external storage permission or folder picker is required.
+    private void initializeKittaStorage() {
+        File base = new File(getFilesDir(), "Kitta");
+        File workspace = new File(base, "Workspace");
+        File knowledge = new File(base, "Knowledge");
+        File config = new File(base, "Config");
+        File models = new File(base, "Models");
+        File cacheModels = new File(getCacheDir(), "Kitta/Models");
+
+        File[] required = {
+            base, workspace, knowledge, config, models, cacheModels
+        };
+
+        for (File directory : required) {
+            if (!directory.exists()) {
+                if (!directory.mkdirs() && !directory.exists()) {
+                    throw new IllegalStateException(
+                        "Cannot initialize storage: " + directory.getAbsolutePath()
+                    );
+                }
+            }
+        }
+
+        SharedPreferences prefs = getSharedPreferences(
+            PREFS_NAME, MODE_PRIVATE
+        );
+        if (!prefs.getBoolean("kitta_storage_initialized", false)) {
+            prefs.edit()
+                .putBoolean("kitta_storage_initialized", true)
+                .apply();
+        }
+    }
+    private native boolean nativeLoadModel(String modelPath, int contextLimit);
+    private native void nativeUnloadModel();
+    private native boolean nativeGenerate(String requestId, String prompt, int maxTokens);
+    private native void nativeInterrupt();
+
+    private static boolean NATIVE_LIBRARY_AVAILABLE = false;
+    static {
+        try { System.loadLibrary("kitta_native"); NATIVE_LIBRARY_AVAILABLE = true; } catch (UnsatisfiedLinkError ignored) { NATIVE_LIBRARY_AVAILABLE = false; }
+    }
+
+    public void onNativeToken(String requestId, String token) {
+        emitNativeCallback("__kittaOnNativeToken", requestId, token);
+    }
+    public void onNativeDone(String requestId) {
+        emitNativeCallback("__kittaOnNativeDone", requestId, "");
+    }
+    public void onNativeError(String requestId, String message) {
+        emitNativeCallback("__kittaOnNativeError", requestId, message);
+    }
+    private void emitNativeCallback(String function, String requestId, String value) {
+        if (webView == null) return;
+        String id = JSONObject.quote(requestId == null ? "" : requestId);
+        String text = JSONObject.quote(value == null ? "" : value);
+        String js = function + "(" + id + ("__kittaOnNativeDone".equals(function) ? ")" : "," + text + ")");
+        runOnUiThread(() -> { if (webView != null) webView.evaluateJavascript(js, null); });
+    }
+    private void emitNativeModelLoading(String modelName) {
+        if (webView == null) return;
+        String name = JSONObject.quote(modelName);
+        runOnUiThread(() -> { if (webView != null) webView.evaluateJavascript("window.__kittaNativeModelLoading&&window.__kittaNativeModelLoading(" + name + ")", null); });
+    }
+    private void emitNativeModelLoaded(String modelName) {
+        if (webView == null) return;
+        String name = JSONObject.quote(modelName);
+        runOnUiThread(() -> { if (webView != null) webView.evaluateJavascript("window.__kittaNativeModelLoaded&&window.__kittaNativeModelLoaded(" + name + ")", null); });
+    }
+    private void emitNativeModelError(String message) {
+        if (webView == null) return;
+        String text = JSONObject.quote(message == null ? "Native model load failed." : message);
+        runOnUiThread(() -> { if (webView != null) webView.evaluateJavascript("window.__kittaNativeModelError&&window.__kittaNativeModelError(" + text + ")", null); });
+    }
+    private void startNativeModelPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try { startActivityForResult(intent, NATIVE_MODEL_PICKER_REQ); }
+        catch (Exception e) { emitNativeModelError("Unable to open model picker: " + e.getMessage()); }
+    }
+    private void loadSelectedNativeModel(Uri uri) {
+        new Thread(() -> {
+            try {
+                String name = "model.gguf";
+                Cursor c = getContentResolver().query(uri, null, null, null, null);
+                if (c != null) { try { if (c.moveToFirst()) { int idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME); if (idx >= 0) name = c.getString(idx); } } finally { c.close(); } }
+                if (!name.toLowerCase(Locale.ROOT).endsWith(".gguf")) { emitNativeModelError("Select a .gguf model file."); return; }
+                name = name.replaceAll("[^A-Za-z0-9._-]", "_");
+                emitNativeModelLoading(name);
+                long expectedSize = -1L;
+                try (Cursor sc = getContentResolver().query(uri, new String[]{android.provider.OpenableColumns.SIZE}, null, null, null)) {
+                    if (sc != null && sc.moveToFirst() && !sc.isNull(0)) expectedSize = sc.getLong(0);
+                } catch (Exception ignored) {}
+                File target = new File(new File(getFilesDir(), "Kitta/Models"), name);
+                if (!target.exists() || target.length() == 0 || (expectedSize > 0 && target.length() != expectedSize)) {
+                    try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new java.io.FileOutputStream(target)) {
+                        if (in == null) throw new IOException("Cannot open selected file.");
+                        byte[] buffer = new byte[1024 * 1024]; int count; while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+                    }
+                }
+                boolean loaded = nativeLoadModel(target.getAbsolutePath(), 4096);
+                if (!loaded) { emitNativeModelError("llama.cpp could not load the selected GGUF model."); return; }
+                emitNativeModelLoaded(name);
+            } catch (Exception e) { emitNativeModelError("Native model load failed: " + e.getMessage()); }
+        }).start();
+    }
+    private String buildNativePrompt(JSONObject request) throws Exception {
+        JSONArray messages = request.optJSONArray("messages");
+        StringBuilder prompt = new StringBuilder();
+        if (messages != null) for (int i = 0; i < messages.length(); i++) {
+            JSONObject msg = messages.optJSONObject(i); if (msg == null) continue;
+            String role = msg.optString("role", "user");
+            Object content = msg.opt("content");
+            prompt.append(role).append(": ").append(content == null ? "" : content.toString()).append("\n");
+        }
+        prompt.append("assistant: ");
+        return prompt.toString();
+    }
 
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
@@ -73,6 +196,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        initializeKittaStorage();
 
         webView = new WebView(this);
         webView.setLayoutParams(new ViewGroup.LayoutParams(
@@ -100,7 +224,7 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(new KittaAndroidBridge(), "KittaAndroid");
 
         // Saved folder URIs are restored via the JS bridge call
-        // KittaAndroid.restoreSavedFolder() once the web bundle is ready —
+        // KittaAndroid.restoreSavedFolder() once the web bundle is ready â€”
         // scanning here would race the page load and drop the payload.
 
         webView.setWebViewClient(new WebViewClient() {
@@ -192,6 +316,35 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public boolean isNativeInferenceAvailable() { return NATIVE_LIBRARY_AVAILABLE; }
+        @JavascriptInterface
+        public void selectNativeModel() { runOnUiThread(() -> startNativeModelPicker()); }
+        @JavascriptInterface
+        public void loadNativeModelFromWorkspace(String relativePath, int contextLimit) {
+            Uri uri = relativePathToUri.get(relativePath);
+            if (uri == null) { emitNativeModelError("Workspace model file not found: " + relativePath); return; }
+            loadSelectedNativeModel(uri);
+        }
+        @JavascriptInterface
+        public void unloadNativeModel() { nativeInterrupt(); new Thread(() -> nativeUnloadModel()).start(); }
+        @JavascriptInterface
+        public void interruptNativeGeneration() { nativeInterrupt(); }
+        @JavascriptInterface
+        public boolean generateNative(String requestJson) {
+            try {
+                JSONObject request = new JSONObject(requestJson);
+                String requestId = request.optString("requestId", "");
+                String prompt = buildNativePrompt(request);
+                int maxTokens = Math.min(2048, Math.max(1, request.optInt("maxTokens", 512)));
+                new Thread(() -> {
+                    boolean started = nativeGenerate(requestId, prompt, maxTokens);
+                    if (!started) onNativeError(requestId, "Native generation could not start.");
+                }).start();
+                return true;
+            } catch (Exception e) { return false; }
+        }
+
+        @JavascriptInterface
         public void restoreSavedFolder() {
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
 
@@ -229,7 +382,7 @@ public class MainActivity extends Activity {
          * Runs on the WebView JavaBridge thread; HTTPS-only endpoints with
          * connect/read timeouts bound the call. Returns a JSON string:
          *   {provider, answer, results:[{title,url,snippet}]}
-         * or {error: string} — the JS layer validates and propagates failures.
+         * or {error: string} â€” the JS layer validates and propagates failures.
          */
         @JavascriptInterface
         public String webSearchJson(String query, int maxResults) {
@@ -248,7 +401,7 @@ public class MainActivity extends Activity {
                 }
                 int limit = maxResults <= 0 ? 5 : Math.min(maxResults, 8);
 
-                // 1. Live NSE/BSE quote FIRST — return exclusively when found so
+                // 1. Live NSE/BSE quote FIRST â€” return exclusively when found so
                 //    stock queries never get diluted with unrelated web results.
                 try {
                     JSONObject stock = lookupStockQuote(q);
@@ -343,7 +496,7 @@ public class MainActivity extends Activity {
                     // Per-source failure is non-fatal; try the next source.
                 }
 
-                // 4. Last-resort fallback: Wikipedia (background reference only —
+                // 4. Last-resort fallback: Wikipedia (background reference only â€”
                 //    never the preferred source for live/financial queries).
                 boolean hasKannada = q.matches(".*[\\u0C80-\\u0CFF].*");
                 boolean hasDevanagari = q.matches(".*[\\u0900-\\u097F].*");
@@ -365,7 +518,7 @@ public class MainActivity extends Activity {
                             String url = "https://" + wikiLang + ".wikipedia.org/wiki/"
                                     + Uri.encode(title.replace(' ', '_'));
                             results.put(new JSONObject()
-                                    .put("title", title + " — Wikipedia ("
+                                    .put("title", title + " â€” Wikipedia ("
                                             + wikiLang.toUpperCase(Locale.ROOT) + ")")
                                     .put("url", url)
                                     .put("snippet", snippet));
@@ -408,7 +561,7 @@ public class MainActivity extends Activity {
     private JSONObject lookupStockQuote(String query) {
         String lower = query.toLowerCase(Locale.ROOT);
         boolean isMarketQuery =
-                lower.contains("share price") || lower.contains("stock price")
+                lower.contains("share price") || lower.contains("stock price") || lower.contains("price of")
                         || lower.contains("nse") || lower.contains("bse")
                         || lower.contains("nifty") || lower.contains("sensex")
                         || lower.contains("quote") || lower.contains("market cap");
@@ -476,6 +629,7 @@ public class MainActivity extends Activity {
         if (lower.contains("tata motors")) return "TATAMOTORS.NS";
         if (lower.contains("bharti") || lower.contains("airtel")) return "BHARTIARTL.NS";
         if (lower.matches(".*\\btcs\\b.*") || lower.contains("tata consultancy")) return "TCS.NS";
+        if (lower.matches(".*\\bbdl\\b.*") || lower.contains("bharat dynamics")) return "BDL.NS";
         if (lower.contains("titan")) return "TITAN.NS";
         if (lower.contains("maruti")) return "MARUTI.NS";
         if (lower.contains("bajaj finance")) return "BAJFINANCE.NS";
@@ -711,8 +865,9 @@ public class MainActivity extends Activity {
             JSONArray filesArray = new JSONArray();
             List<String> skipped = new ArrayList<>();
             ScanStats stats = new ScanStats();
+            Map<String, JSONObject> modelFolders = new HashMap<>();
             scanTreeRecursive(cr, treeUri, rootDocId, "", 0, filesArray, skipped, stats,
-                    "workspace".equals(purpose));
+                    "workspace".equals(purpose), modelFolders);
 
             JSONObject result = new JSONObject();
             result.put("purpose", purpose);
@@ -728,6 +883,9 @@ public class MainActivity extends Activity {
             result.put("unsupportedCount", stats.unsupported);
             result.put("unsupportedSample", new JSONArray(stats.unsupportedSample));
             result.put("modelAssetCount", stats.modelAssets);
+            JSONArray mfArray = new JSONArray();
+            for (JSONObject mf : modelFolders.values()) mfArray.put(mf);
+            result.put("modelFolders", mfArray);
 
             if ("knowledge".equals(purpose)) {
                 // Stream file payloads to the WebView in small batches so large
@@ -848,7 +1006,8 @@ public class MainActivity extends Activity {
             JSONArray outFiles,
             List<String> skipped,
             ScanStats stats,
-            boolean trackWriteUris) {
+            boolean trackWriteUris,
+            Map<String, JSONObject> modelFolders) {
         if (depth > MAX_SCAN_DEPTH) {
             stats.depthLimitReached = true;
             return;
@@ -885,21 +1044,57 @@ public class MainActivity extends Activity {
 
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                     if ("node_modules".equals(name) || "dist".equals(name) || "build".equals(name)) continue;
-                    scanTreeRecursive(cr, treeUri, docId, relPath, depth + 1, outFiles, skipped, stats, trackWriteUris);
+                    scanTreeRecursive(cr, treeUri, docId, relPath, depth + 1, outFiles, skipped, stats, trackWriteUris, modelFolders);
                     continue;
                 }
 
                 // Model weight shards under models/ belong to the model
-                // workflow, not the document parser — never count them as
+                // workflow, not the document parser â€” never count them as
                 // unsupported files or feed them to LiteParse.
-                if (trackWriteUris && relPath.startsWith("models/")
-                        && isModelAssetFile(name)) {
-                    stats.modelAssets++;
-                    continue;
+                if (trackWriteUris && relPath.startsWith("models/")) {
+                    String[] segs = relPath.split("/");
+                    if (segs.length >= 3) {
+                        String sub = segs[1];
+                        JSONObject mf = modelFolders.get(sub);
+                        if (mf == null) {
+                            mf = new JSONObject();
+                            mf.put("folderName", sub);
+                            mf.put("weightCount", 0);
+                            mf.put("hasMlcConfig", false);
+                            mf.put("hasManifest", false);
+                            mf.put("ggufFiles", new JSONArray());
+                            mf.put("files", new JSONArray());
+                            modelFolders.put(sub, mf);
+                        }
+                        String ln = name.toLowerCase(Locale.ROOT);
+                        mf.getJSONArray("files").put(name);
+                        if ("mlc-chat-config.json".equals(ln) || "ndarray-cache.json".equals(ln)) mf.put("hasMlcConfig", true);
+                        if ("kitta-model.json".equals(ln) || "model.json".equals(ln)) mf.put("hasManifest", true);
+                        if (ln.endsWith(".gguf")) {
+                            mf.getJSONArray("ggufFiles").put(name);
+                            relativePathToUri.put(relPath, DocumentsContract.buildDocumentUriUsingTree(treeUri, docId));
+                        }
+                        if (isModelAssetFile(name)) {
+                            stats.modelAssets++;
+                            mf.put("weightCount", mf.getInt("weightCount") + 1);
+                            continue;
+                        }
+                    } else if (name.toLowerCase(Locale.ROOT).endsWith(".gguf")) {
+                        stats.modelAssets++;
+                        relativePathToUri.put(relPath, DocumentsContract.buildDocumentUriUsingTree(treeUri, docId));
+                        JSONObject item = new JSONObject();
+                        item.put("path", relPath);
+                        item.put("name", name);
+                        item.put("size", size);
+                        item.put("lastModified", lastMod);
+                        item.put("lazy", true);
+                        outFiles.put(item);
+                        continue;
+                    }
                 }
 
                 if (!isSupportedDocument(name)) {
-                    // Classify rather than silently skip — the UI reports these
+                    // Classify rather than silently skip â€” the UI reports these
                     // separately from read failures.
                     stats.unsupported++;
                     if (stats.unsupportedSample.size() < 10) {
@@ -969,6 +1164,9 @@ public class MainActivity extends Activity {
                     if (trackWriteUris) {
                         relativePathToUri.put(relPath, docUri);
                     }
+                } catch (SecurityException se) {
+                    stats.skipped++;
+                    skipped.add(relPath + ": Android Scoped Storage blocked folder-tree read ? use Knowledge -> 'Add files' to import directly.");
                 } catch (Exception e) {
                     stats.skipped++;
                     skipped.add(relPath + ": " + e.getMessage());
@@ -1032,7 +1230,7 @@ public class MainActivity extends Activity {
             cleanPath = "index.html";
         }
 
-        // The standalone APK has no backend — answer /api/* with a JSON 404 so
+        // The standalone APK has no backend â€” answer /api/* with a JSON 404 so
         // fetch() callers get a parseable error instead of index.html (HTTP 200).
         if (cleanPath.startsWith("api/")) {
             byte[] body = "{\"error\":\"Offline native APK mode\"}"
@@ -1068,7 +1266,7 @@ public class MainActivity extends Activity {
                 || cleanPath.equals("sw.js");
         headers.put("Cache-Control", noCache ? "no-cache" : "public, max-age=31536000");
 
-        // Binary assets (images, fonts, wasm, …) must not declare a charset.
+        // Binary assets (images, fonts, wasm, â€¦) must not declare a charset.
         String encoding = isTextMimeType(mime) ? "UTF-8" : null;
         return new WebResourceResponse(mime, encoding, 200, "OK", headers, stream);
     }
@@ -1109,6 +1307,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == NATIVE_MODEL_PICKER_REQ) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) loadSelectedNativeModel(data.getData());
+            return;
+        }
+
         if (requestCode == FOLDER_PICKER_REQ) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 final Uri treeUri = data.getData();
@@ -1142,11 +1345,14 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
-        } else {
-            super.onBackPressed();
-        }
+        if (webView != null && webView.canGoBack()) { webView.goBack(); return; }
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Exit Kitta Mobile AI?")
+            .setMessage("Stop generation and close the app?")
+            .setNegativeButton("Cancel", (dialog, which) -> dialog.dismiss())
+            .setPositiveButton("Exit", (dialog, which) -> {
+                new Thread(() -> { try { nativeInterrupt(); nativeUnloadModel(); } catch (Throwable ignored) { } runOnUiThread(() -> finish()); }).start();
+            }).show();
     }
 
     @Override
@@ -1166,3 +1372,4 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 }
+

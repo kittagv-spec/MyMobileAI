@@ -236,14 +236,30 @@ export function answerSimpleMathQuestion(query: string): string | null {
  * mixing foreign characters — which naive script-mix checks miss.
  */
 export function isCorruptedLlmOutput(text: string): boolean {
-  const sample = String(text || '');
-  if (sample.length < 40) return false;
-  // Same character repeated many times in a row (e.g. " heerereeee", "ـــــ")
+  const sample = String(text || '').trim();
+  if (sample.length < 28) return false;
   if (/(.)\1{14,}/.test(sample)) return true;
-  // A short phrase (1–4 words) repeated 3+ times consecutively
   if (/(\S+(?:\s+\S+){0,3})\s*(?:\1\s*){3,}/.test(sample)) return true;
-  // Degenerate ultra-long single "word" (no spaces) — almost certainly a loop
   if (/\S{300,}/.test(sample)) return true;
+
+  const foreignScripts = [
+    /[\u0400-\u04FF]/, // Cyrillic
+    /[\u4E00-\u9FFF]/, // CJK Han
+    /[\u3040-\u30FF]/, // Hiragana/Katakana
+    /[\u0600-\u06FF]/, // Arabic
+    /[\u0E00-\u0E7F]/, // Thai
+    /[\uAC00-\uD7AF]/, // Hangul
+  ];
+  let hits = 0;
+  for (const rx of foreignScripts) {
+    if (rx.test(sample)) hits++;
+  }
+  if (hits >= 3) return true;
+  if (hits >= 2 && /[A-Za-z\u0900-\u097F\u0C80-\u0CFF]/.test(sample)) {
+    const words = sample.split(/\s+/).filter(Boolean);
+    const nonSpace = sample.replace(/\s+/g, '').length;
+    if (words.length >= 4 && nonSpace / words.length > 9.5) return true;
+  }
   return false;
 }
 

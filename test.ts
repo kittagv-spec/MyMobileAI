@@ -849,6 +849,41 @@ test('Workspace: scanModelPackagesFromFiles discovers models/<sub>/ packages', (
   assert.ok(/incomplete/i.test(junk?.error || ''), 'error must explain the folder is incomplete');
 });
 
+
+// 15. R2/R3/R5 regression checks: native modelFolders, filtered KB inventory, and multi-script FP16 guard
+test('R2/R3/R5 regression checks: modelFolders, filtered KB inventory, and multi-script guard', () => {
+  const nativePkgs = scanModelPackagesFromFiles(
+    [],
+    [
+      {folderName: 'Llama-3.2-1B-Instruct-q4f16_1-MLC', weightCount: 22, hasMlcConfig: true, files: ['mlc-chat-config.json']},
+      {folderName: 'gemma-gguf', weightCount: 1, ggufFiles: ['gemma-2-2b.Q4_K_M.gguf'], files: ['gemma-2-2b.Q4_K_M.gguf']},
+      {folderName: 'configs', weightCount: 0, files: ['app_settings.json']},
+    ],
+  );
+  assert.equal(nativePkgs.length, 3);
+  const mlcPkg = nativePkgs.find((p) => p.folderName === 'Llama-3.2-1B-Instruct-q4f16_1-MLC');
+  const ggufPkg = nativePkgs.find((p) => p.folderName === 'gemma-gguf');
+  const cfgPkg = nativePkgs.find((p) => p.folderName === 'configs');
+  assert.equal(mlcPkg?.modelId, 'Llama-3.2-1B-Instruct-q4f16_1-MLC');
+  assert.equal(mlcPkg?.error, undefined);
+  assert.equal(ggufPkg?.modelId, 'gemma-2-2b.Q4_K_M.gguf');
+  assert.ok(cfgPkg?.error);
+
+  const chunks = [
+    {id: '1', source: 'Data/notes.txt', page: 1, text: 'hello', length: 5, indexedAt: ''},
+    {id: '2', source: 'README.md', page: 1, text: 'world', length: 5, indexedAt: ''},
+  ];
+  const filtered = answerKnowledgeInventoryQuestion('List all .txt files from knowledge base Data', chunks) || '';
+  assert.ok(filtered.includes('Data/notes.txt'));
+  assert.ok(!filtered.includes('README.md'));
+
+  assert.equal(
+    isCorruptedLlmOutput('compromising????wniaddr ??Traits ??Justice?? ??'),
+    true,
+    'multi-script WebGPU FP16 token soup must be flagged as corrupted',
+  );
+});
+
 async function main() {
   let passed = 0;
   let failed = 0;

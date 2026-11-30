@@ -93,77 +93,89 @@ function ensureNativeCallbacks(): void {
     __kittaOnNativeToken?: (requestId: string, token: string) => void;
     __kittaOnNativeDone?: (requestId: string) => void;
     __kittaOnNativeError?: (requestId: string, message: string) => void;
+    __kittaNativeModelLoaded?: (modelName: string) => void;
+    __kittaNativeModelError?: (message: string) => void;
+    __kittaNativeModelLoading?: (modelName: string) => void;
   };
-  if (win.__kittaOnNativeToken) return;
-
-  win.__kittaOnNativeToken = (requestId, token) => {
+  if (!win.__kittaOnNativeToken) win.__kittaOnNativeToken = (requestId, token) => {
     const req = nativeRequests.get(requestId);
     if (!req || req.signal.aborted) return;
     req.text += token;
     req.onDelta(req.text);
   };
-  win.__kittaOnNativeDone = (requestId) => {
+  if (!win.__kittaOnNativeDone) win.__kittaOnNativeDone = (requestId) => {
     const req = nativeRequests.get(requestId);
     if (!req) return;
     nativeRequests.delete(requestId);
     req.resolve(req.text);
   };
-  win.__kittaOnNativeError = (requestId, message) => {
+  if (!win.__kittaOnNativeError) win.__kittaOnNativeError = (requestId, message) => {
     const req = nativeRequests.get(requestId);
     if (!req) return;
     nativeRequests.delete(requestId);
     req.reject(new Error(message || 'Native inference failed.'));
   };
+  win.__kittaNativeModelLoaded = (modelName) => {
+    activeEngine = {kind: 'native', modelId: `GGUF:${modelName}`};
+    activeModelId = `GGUF:${modelName}`;
+    window.dispatchEvent(new CustomEvent('kitta-native-model-loaded', {detail: {modelId: activeModelId}}));
+  };
+  win.__kittaNativeModelError = (message) => {
+    window.dispatchEvent(new CustomEvent('kitta-native-model-error', {detail: {message}}));
+  };
+  win.__kittaNativeModelLoading = (modelName) => {
+    window.dispatchEvent(new CustomEvent('kitta-native-model-loading', {detail: {modelName}}));
+  };
 }
 
 export const CURATED_MODELS: ModelCatalogItem[] = [
   {
+    id: 'Qwen2.5-1.5B-Instruct-q4f32_1-MLC',
+    name: 'Qwen 2.5 1.5B Instruct (FP32 ? Android Safe)',
+    vramMB: 1889,
+    family: 'Qwen 2.5',
+    tier: 'capable',
+    description: 'FP32 weights prevent mobile WebGPU FP16 gibberish while keeping strong English & Indic quality.',
+  },
+  {
+    id: 'Llama-3.2-1B-Instruct-q4f32_1-MLC',
+    name: 'Llama 3.2 1B Instruct (FP32 ? Android Safe)',
+    vramMB: 1129,
+    family: 'Llama 3.2',
+    tier: 'balanced',
+    description: 'Fast, crash-free FP32 model tuned for Android WebGPU phones.',
+  },
+  {
+    id: 'Qwen2.5-0.5B-Instruct-q4f32_1-MLC',
+    name: 'Qwen 2.5 0.5B Instruct (FP32 ? Ultra-Light)',
+    vramMB: 1060,
+    family: 'Qwen 2.5',
+    tier: 'ultra-fast',
+    description: 'Lightest FP32 model for low-RAM devices.',
+  },
+  {
     id: 'Qwen2.5-3B-Instruct-q4f16_1-MLC',
-    name: 'Qwen 2.5 3B Instruct',
+    name: 'Qwen 2.5 3B Instruct (FP16 ? High-VRAM)',
     vramMB: 2505,
     family: 'Qwen 2.5',
     tier: 'capable',
-    description: 'Highest reasoning, coding, and multilingual quality (English, Kannada & Devanagari).',
+    description: 'Highest reasoning, coding, and multilingual quality on 8+ GB devices.',
   },
   {
     id: 'gemma-2-2b-it-q4f16_1-MLC',
-    name: 'Gemma 2 2B Instruct',
+    name: 'Gemma 2 2B Instruct (FP16)',
     vramMB: 1895,
     family: 'Gemma 2',
     tier: 'capable',
-    description: 'Strong Indic tokenizer for crisp Kannada (ಕನ್ನಡ) and Devanagari (देवनागरी) responses.',
+    description: 'Strong Indic tokenizer for Kannada and Devanagari on supported GPUs.',
   },
   {
     id: 'Llama-3.2-3B-Instruct-q4f16_1-MLC',
-    name: 'Llama 3.2 3B Instruct',
+    name: 'Llama 3.2 3B Instruct (FP16)',
     vramMB: 2264,
     family: 'Llama 3.2',
     tier: 'capable',
     description: 'Strong multi-turn instruction following and clear structured synthesis.',
-  },
-  {
-    id: 'Qwen2.5-1.5B-Instruct-q4f16_1-MLC',
-    name: 'Qwen 2.5 1.5B Instruct',
-    vramMB: 1630,
-    family: 'Qwen 2.5',
-    tier: 'balanced',
-    description: 'Balanced mobile quality for coding, local RAG, and Kannada/Devanagari summaries.',
-  },
-  {
-    id: 'Llama-3.2-1B-Instruct-q4f16_1-MLC',
-    name: 'Llama 3.2 1B Instruct',
-    vramMB: 879,
-    family: 'Llama 3.2',
-    tier: 'ultra-fast',
-    description: 'Compact footprint built for 6 GB Android and iOS devices with fast startup.',
-  },
-  {
-    id: 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC',
-    name: 'Qwen 2.5 0.5B Instruct',
-    vramMB: 945,
-    family: 'Qwen 2.5',
-    tier: 'ultra-fast',
-    description: 'Lightest model for constrained memory and quick offline responses.',
   },
 ];
 
@@ -247,6 +259,31 @@ export function getFullModelCatalog(): ModelCatalogItem[] {
   return combined;
 }
 
+
+export function loadNativeModelFromWorkspace(relativePath: string, contextLimit = 4096): boolean {
+  const bridge = getKittaAndroidBridge();
+  if (!bridge?.loadNativeModelFromWorkspace || !isNativeInferenceAvailable()) return false;
+  ensureNativeCallbacks();
+  try {
+    bridge.loadNativeModelFromWorkspace(relativePath, contextLimit);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function requestNativeModelSelection(): boolean {
+  const bridge = getKittaAndroidBridge();
+  if (!bridge?.selectNativeModel || !isNativeInferenceAvailable()) return false;
+  ensureNativeCallbacks();
+  try {
+    bridge.selectNativeModel();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function getActiveEngine(): ActiveEngine | null {
   return activeEngine;
 }
@@ -303,37 +340,6 @@ export function interruptModelGeneration(): void {
   }
 }
 
-async function tryLoadNativeModel(
-  modelId: string,
-  contextLimit: number,
-  onProgress: (progress: number, text: string) => void,
-  isStale?: () => boolean,
-): Promise<boolean> {
-  const bridge = getKittaAndroidBridge();
-  if (!bridge?.loadNativeModel || !isNativeInferenceAvailable()) return false;
-
-  onProgress(0.05, `Initializing ${modelId} on native Android inference…`);
-  try {
-    await unloadEngine();
-    if (isStale?.()) return false;
-    const loaded = bridge.loadNativeModel(modelId, contextLimit);
-    if (!loaded) return false;
-    if (isStale?.()) {
-      try {
-        bridge.unloadNativeModel?.();
-      } catch {
-        // Ignore
-      }
-      return false;
-    }
-    activeEngine = {kind: 'native', modelId};
-    activeModelId = modelId;
-    onProgress(1, 'Local model ready on native Android inference.');
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export async function loadModelById(
   modelId: string,
@@ -347,7 +353,6 @@ export async function loadModelById(
 
   // 1. Native Android inference is the fallback when WebGPU is unavailable.
   if (!hasWebGpu) {
-    if (await tryLoadNativeModel(modelId, contextLimit, onProgress, isStale)) return;
     if (isStale()) return;
     throw new Error(
       '[init:webgpu-unavailable] WebGPU is not available in this WebView and no native Android inference engine is bundled. ' +
@@ -360,7 +365,6 @@ export async function loadModelById(
   const {module, source} = await loadWebLLMRuntime(workspaceRoot);
   if (isStale()) return; // superseded while the runtime was loading
   if (!module) {
-    if (await tryLoadNativeModel(modelId, contextLimit, onProgress, isStale)) return;
     if (isStale()) return;
     throw new Error(
       `[init:runtime-unavailable] WebLLM runtime could not be loaded (${source}). ` +
@@ -404,7 +408,6 @@ export async function loadModelById(
     if (isStale()) return;
     // A broken/unsupported WebGPU adapter should not strand the user: try native.
     await unloadEngine();
-    if (await tryLoadNativeModel(modelId, contextLimit, onProgress, isStale)) return;
     if (isStale()) return;
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`[init:model-load] Failed to initialize ${modelId}: ${detail}`);
@@ -655,43 +658,111 @@ export async function scanLocalWorkspaceModels(
 
 const MODEL_WEIGHT_RE = /\.(bin|onnx|gguf|task|tflite|safetensors|mlpackage|mlmodel)$/i;
 
-/**
- * Builds LocalModelPackage entries from a flat workspace file list (used for
- * the Android SAF lazy-scan path, where there is no FileSystemDirectoryHandle
- * to enumerate). Detects models/<subfolder>/ layouts and validates each
- * candidate against a supported model layout: a kitta-model.json manifest
- * with model_id, or recognizable model weight/config files. Arbitrary
- * directories under models/ are reported as incomplete, never as loadable.
- */
-export function scanModelPackagesFromFiles(files: WorkspaceFile[]): LocalModelPackage[] {
-  const dirs = new Map<string, {manifest?: string; fileCount: number; hasWeights: boolean}>();
+export interface NativeModelFolderInfo {
+  folderName: string;
+  weightCount: number;
+  hasMlcConfig?: boolean;
+  hasManifest?: boolean;
+  ggufFiles?: string[];
+  files?: string[];
+}
+
+export function scanModelPackagesFromFiles(
+  files: WorkspaceFile[],
+  nativeModelFolders?: NativeModelFolderInfo[],
+): LocalModelPackage[] {
+  const packages: LocalModelPackage[] = [];
+  const handled = new Set<string>();
+
+  for (const mf of nativeModelFolders || []) {
+    handled.add(mf.folderName);
+    const totalFiles = mf.files?.length || mf.weightCount || 0;
+    const ggufs = mf.ggufFiles || [];
+    if (ggufs.length > 0) {
+      packages.push({
+        folderName: mf.folderName,
+        modelId: ggufs[0],
+        source: `models/${mf.folderName}/${ggufs[0]}`,
+        fileCount: totalFiles,
+      });
+      continue;
+    }
+    if (!mf.hasManifest && !mf.hasMlcConfig && mf.weightCount === 0) {
+      packages.push({
+        folderName: mf.folderName,
+        fileCount: totalFiles,
+        error: 'Incomplete model folder ? no manifest or model weight files found.',
+      });
+      continue;
+    }
+    if (mf.weightCount === 0) {
+      packages.push({
+        folderName: mf.folderName,
+        fileCount: totalFiles,
+        error: 'Incomplete model folder ? config found but 0 weight shards.',
+      });
+      continue;
+    }
+    packages.push({
+      folderName: mf.folderName,
+      modelId: mf.folderName,
+      source: 'local workspace',
+      fileCount: totalFiles,
+    });
+  }
+
+  // Direct .gguf files placed at models/<file>.gguf
   for (const f of files) {
-    const m = /^models\/([^/]+)\//.exec(f.path);
-    if (!m) continue;
-    const folder = m[1];
-    const entry = dirs.get(folder) || {fileCount: 0, hasWeights: false};
+    const topGguf = /^models\/([^/]+\.gguf)$/i.exec(f.path);
+    if (topGguf) {
+      packages.push({
+        folderName: topGguf[1],
+        modelId: topGguf[1],
+        source: f.path,
+        fileCount: 1,
+      });
+    }
+  }
+
+  const dirs = new Map<string, {manifest?: string; hasConfig: boolean; fileCount: number; hasWeights: boolean; gguf?: string}>();
+  for (const f of files) {
+    const m = /^models\/([^/]+)\/(.+)$/.exec(f.path);
+    if (!m || handled.has(m[1])) continue;
+    const [, folder, inner] = m;
+    const entry = dirs.get(folder) || {hasConfig: false, fileCount: 0, hasWeights: false};
     entry.fileCount++;
     if (MODEL_WEIGHT_RE.test(f.name)) entry.hasWeights = true;
-    if (/^models\/[^/]+\/kitta-model\.json$/i.test(f.path) && f.content) {
-      entry.manifest = f.content;
-    }
+    if (/\.gguf$/i.test(f.name) && !entry.gguf) entry.gguf = f.name;
+    if (/^(mlc-chat-config|ndarray-cache)\.json$/i.test(inner)) entry.hasConfig = true;
+    if (/^kitta-model\.json$/i.test(inner) && f.content) entry.manifest = f.content;
     dirs.set(folder, entry);
   }
-  const packages: LocalModelPackage[] = [];
+
   for (const [folderName, entry] of dirs) {
-    // No manifest and no recognizable model files → incomplete folder, not a model.
-    if (entry.manifest === undefined && !entry.hasWeights) {
+    if (entry.gguf) {
+      packages.push({
+        folderName,
+        modelId: entry.gguf,
+        source: `models/${folderName}/${entry.gguf}`,
+        fileCount: entry.fileCount,
+      });
+      continue;
+    }
+    if (entry.manifest === undefined && !entry.hasWeights && !entry.hasConfig) {
       packages.push({
         folderName,
         fileCount: entry.fileCount,
-        error: 'Incomplete model folder — no manifest or model weight files found.',
+        error: 'Incomplete model folder ? no manifest or model weight files found.',
       });
       continue;
     }
     if (entry.manifest === undefined) {
-      // Weight files present but lazy manifest not loaded — list as a package
-      // candidate without inventing a model id.
-      packages.push({folderName, fileCount: entry.fileCount});
+      packages.push({
+        folderName,
+        modelId: entry.hasConfig ? folderName : undefined,
+        source: entry.hasConfig ? 'local workspace' : undefined,
+        fileCount: entry.fileCount,
+      });
       continue;
     }
     try {
@@ -717,10 +788,6 @@ export function scanModelPackagesFromFiles(files: WorkspaceFile[]): LocalModelPa
   return packages.sort((a, b) => a.folderName.localeCompare(b.folderName));
 }
 
-/**
- * Purge CacheStorage entries belonging to a single model (partial/corrupt
- * downloads). Matches request URLs containing the model id.
- */
 export async function clearModelCache(modelId: string): Promise<number> {
   if (!('caches' in window) || !modelId) return 0;
   const needle = modelId.toLowerCase();

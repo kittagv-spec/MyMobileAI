@@ -5,8 +5,12 @@
 export interface KittaNativeInferenceBridge {
   /** True when a native (non-WebGPU) inference backend is bundled and ready. */
   isNativeInferenceAvailable?: () => boolean;
-  /** Load a model into the native backend. Returns false when unsupported. */
-  loadNativeModel?: (modelId: string, contextLimit: number) => boolean;
+  /** Load a GGUF file by its app-private filesystem path. */
+  loadNativeModel?: (modelPath: string, contextLimit: number) => boolean;
+  /** Open Android document picker for a GGUF model. */
+  selectNativeModel?: () => void;
+  /** Load a GGUF model directly from a connected workspace relative path. */
+  loadNativeModelFromWorkspace?: (relativePath: string, contextLimit: number) => void;
   unloadNativeModel?: () => void;
   /** Start a streaming generation. Tokens arrive via __kittaOnNativeToken. */
   generateNative?: (requestJson: string) => boolean;

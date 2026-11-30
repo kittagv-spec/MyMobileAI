@@ -10,6 +10,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {LocalModelPackage, ModelCatalogItem} from '../types';
+import {isRunningInsideNativeApp} from '../lib/nativeBridge';
+import {loadNativeModelFromWorkspace, requestNativeModelSelection} from '../lib/webllm';
 
 interface ModelsViewProps {
   catalog: ModelCatalogItem[];
@@ -96,6 +98,21 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
             </button>
           )}
         </div>
+
+        {isRunningInsideNativeApp() && (
+          <div className="p-4 rounded-2xl border border-teal-600/40 dark:border-teal-500/40 bg-teal-50 dark:bg-teal-950/20">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-semibold text-slate-900 dark:text-white">Native GGUF model</h2>
+                <p className="text-xs mt-1 text-slate-600 dark:text-slate-400">Select a GGUF file from Android storage for llama.cpp inference.</p>
+              </div>
+              <button type="button" onClick={() => requestNativeModelSelection()}
+                className="px-4 py-2.5 min-h-[44px] rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold">
+                Select GGUF file
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Active Loading Progress */}
         {loadingModelId && (
@@ -299,8 +316,20 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                       {pkg.error ? (
                         <div className="mt-1 text-rose-600 dark:text-rose-400">{pkg.error}</div>
                       ) : (
-                        <div className="mt-1 text-slate-500 dark:text-slate-400">
-                          Folder: {pkg.folderName}
+                        <div className="mt-1 space-y-2">
+                          <div className="text-slate-500 dark:text-slate-400">
+                            Folder: {pkg.folderName}{pkg.fileCount ? ` ? ${pkg.fileCount} files` : ''}
+                          </div>
+                          {pkg.source?.toLowerCase().endsWith('.gguf') && (
+                            <button
+                              type="button"
+                              disabled={Boolean(loadingModelId)}
+                              onClick={() => loadNativeModelFromWorkspace(pkg.source!)}
+                              className="w-full min-h-[34px] rounded-lg bg-teal-700 dark:bg-teal-600 text-white text-xs font-medium hover:opacity-90 disabled:opacity-40"
+                            >
+                              Load GGUF Model
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>

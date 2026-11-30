@@ -70,6 +70,7 @@ import {
   runModelSanityTest,
   scanLocalWorkspaceModels,
   scanModelPackagesFromFiles,
+  type NativeModelFolderInfo,
   streamLocalCompletion,
   unloadModel,
 } from './lib/webllm';
@@ -123,6 +124,7 @@ interface NativeFolderPayload {
   unsupportedSample?: string[];
   /** Model weight shards recognized under models/ (not document files). */
   modelAssetCount?: number;
+  modelFolders?: NativeModelFolderInfo[];
 }
 
 function decodeBase64ToFile(base64: string, name: string): File {
@@ -182,6 +184,7 @@ export default function App() {
   const [loadProgress, setLoadProgress] = useState(0);
   const [loadStatusText, setLoadStatusText] = useState('');
   const [localPackages, setLocalPackages] = useState<LocalModelPackage[]>([]);
+  const nativeModelFoldersRef = useRef<NativeModelFolderInfo[]>([]);
 
   // Workspace & Files state
   const [workspaceRoot, setWorkspaceRoot] = useState<FileSystemDirectoryHandle | null>(null);
@@ -764,7 +767,8 @@ export default function App() {
 
         // Stage 2: Deep Quality self-verification & refinement pass (when enabled and not aborted)
         let finalOutput = draft;
-        if (deepVerifyEnabled && !controller.signal.aborted && draft.trim().length > 40) {
+        const isCompactModel = /(?:0\.5b|1b|1\.5b|2b)/i.test(activeModelId || '');
+        if (deepVerifyEnabled && !isCompactModel && !controller.signal.aborted && draft.trim().length > 40) {
           setGenerationStage('Stage 2/2 · Verifying accuracy, script fidelity, and clarity…');
           // Stage 2 must see the same verified evidence as Stage 1 — without
           // it the small model rewrites or invents facts it cannot ground.
@@ -910,6 +914,38 @@ export default function App() {
   );
 
   // Model loading handler
+  useEffect(() => {
+    const onNativeLoaded = (event: Event) => {
+      const detail = (event as CustomEvent<{modelId?: string}>).detail;
+      if (detail?.modelId) {
+        setActiveModelId(detail.modelId);
+        setLoadingModelId(null);
+        setLoadProgress(1);
+        setLoadStatusText('Native GGUF model ready.');
+        void refreshDiagnostics();
+      }
+    };
+    const onNativeLoading = (event: Event) => {
+      const detail = (event as CustomEvent<{modelName?: string}>).detail;
+      setLoadingModelId(detail?.modelName || 'Native GGUF');
+      setLoadProgress(0.1);
+      setLoadStatusText('Copying and loading GGUF model on device…');
+    };
+    const onNativeError = (event: Event) => {
+      const detail = (event as CustomEvent<{message?: string}>).detail;
+      setLoadingModelId(null);
+      setLoadStatusText(detail?.message || 'Native model load failed.');
+    };
+    window.addEventListener('kitta-native-model-loading', onNativeLoading);
+    window.addEventListener('kitta-native-model-loaded', onNativeLoaded);
+    window.addEventListener('kitta-native-model-error', onNativeError);
+    return () => {
+      window.removeEventListener('kitta-native-model-loading', onNativeLoading);
+      window.removeEventListener('kitta-native-model-loaded', onNativeLoaded);
+      window.removeEventListener('kitta-native-model-error', onNativeError);
+    };
+  }, [refreshDiagnostics]);
+
   const handleLoadModel = useCallback(
     async (modelId: string) => {
       if (loadingModelId) return; // Guard against concurrent model loads
@@ -954,7 +990,7 @@ export default function App() {
       setLocalPackages(pkgs);
     } else {
       // SAF lazy-scan mode: derive packages from the loaded file list.
-      setLocalPackages(scanModelPackagesFromFiles(files));
+      setLocalPackages(scanModelPackagesFromFiles(files, nativeModelFoldersRef.current));
     }
   }, [workspaceRoot, files]);
 
@@ -1132,8 +1168,8 @@ export default function App() {
 
           const sortedFiles = converted.sort((a, b) => a.path.localeCompare(b.path));
           setFiles(sortedFiles);
-          // IMP-04: populate workspace models/ packages from the scanned paths.
-          setLocalPackages(scanModelPackagesFromFiles(sortedFiles));
+          nativeModelFoldersRef.current = payload.modelFolders || [];
+          setLocalPackages(scanModelPackagesFromFiles(sortedFiles, nativeModelFoldersRef.current));
           const assetNote = payload.modelAssetCount
             ? ` ${payload.modelAssetCount} model weight file(s) under models/ were recognized as model assets.`
             : '';
@@ -1734,27 +1770,71 @@ export default function App() {
 
   const handleIndexWorkspaceFiles = useCallback(async () => {
     if (!files.length) return;
+    const indexable = files.filter((f) => isSupportedKnowledgeFile(f.name));
+    if (!indexable.length) return;
+
     setIndexing({
       active: true,
       current: 0,
-      total: files.length,
-      label: 'Syncing workspace files to Knowledge Base…',
+      total: indexable.length,
+      label: 'Syncing workspace files to Knowledge Base?',
       errors: [],
     });
 
-    const synced = files.flatMap((f) => createChunksForDocument(f.path, f.content));
-    const wsPaths = new Set(files.map((f) => f.path));
-    const kept = knowledgeChunksRef.current.filter((c) => !wsPaths.has(c.source));
+    const bridge = getKittaAndroidBridge();
+    const synced: KnowledgeChunk[] = [];
+    const syncedPaths = new Set<string>();
     const errors: string[] = [];
+
+    for (let i = 0; i < indexable.length; i++) {
+      const f = indexable[i];
+      setIndexing({
+        active: true,
+        current: i + 1,
+        total: indexable.length,
+        label: `Syncing ${f.path}`,
+        errors: [...errors],
+      });
+      try {
+        let text = f.content;
+        if (f.lazy && bridge?.readWorkspaceFile) {
+          const parsed = JSON.parse(bridge.readWorkspaceFile(f.path)) as {
+            content?: string;
+            encoding?: string;
+            error?: string;
+          };
+          if (parsed.error || typeof parsed.content !== 'string') {
+            errors.push(`${f.path}: ${parsed.error || 'Unreadable lazy workspace file'}`);
+            continue;
+          }
+          if (parsed.encoding === 'base64') {
+            text = await extractTextFromFile(decodeBase64ToFile(parsed.content, f.name));
+          } else if (/\.html?$/i.test(f.name)) {
+            text = await extractTextFromFile(new File([parsed.content], f.name, {type: 'text/html'}));
+          } else {
+            text = normalizeUnicodeText(parsed.content);
+          }
+        }
+        if (!text.trim()) continue;
+        synced.push(...createChunksForDocument(f.path, text));
+        syncedPaths.add(f.path);
+      } catch (err) {
+        errors.push(`${f.path}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const kept = knowledgeChunksRef.current.filter((c) => !syncedPaths.has(c.source));
     const persisted = await persistKnowledgeChunks([...kept, ...synced], (message) => {
       errors.push(`Storage: ${message}`);
     });
 
     setIndexing({
       active: false,
-      current: files.length,
-      total: files.length,
-      label: persisted ? 'Workspace synced' : 'Workspace synced (not saved)',
+      current: syncedPaths.size,
+      total: indexable.length,
+      label: persisted
+        ? `Workspace synced (${syncedPaths.size} document${syncedPaths.size === 1 ? '' : 's'})`
+        : 'Workspace synced (not saved)',
       errors,
     });
   }, [files, persistKnowledgeChunks]);

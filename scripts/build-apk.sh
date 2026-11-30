@@ -30,7 +30,7 @@ ZIPALIGN="$(bt zipalign)"
 APKSIGNER="$(bt apksigner)"
 
 if [ ! -f "$ROOT_DIR/dist/index.html" ]; then
-  echo "dist/index.html not found — run 'npm run build' first." >&2
+  echo "dist/index.html not found â€” run 'npm run build' first." >&2
   exit 1
 fi
 
@@ -92,7 +92,7 @@ fi
   "$WORK_DIR/compiled_res.zip"
 
 # 4. Compile Java sources -> DEX
-javac -source 11 -target 11 \
+javac -encoding UTF-8 -source 11 -target 11 \
   -classpath "$PLATFORM_JAR" \
   -d "$WORK_DIR/classes" \
   "$ROOT_DIR/android-src/src/ai/kitta/mobile/MainActivity.java" \
@@ -104,7 +104,7 @@ javac -source 11 -target 11 \
   --output "$WORK_DIR/dex" \
   $(find "$WORK_DIR/classes" -name "*.class")
 
-# 5. Package all dex outputs into APK (classes.dex, classes2.dex, …)
+# 5. Package all dex outputs into APK (classes.dex, classes2.dex, â€¦)
 if command -v zip >/dev/null 2>&1; then
   (cd "$WORK_DIR/dex" && zip -q -u "$WORK_DIR/unsigned.apk" classes*.dex)
 else
@@ -112,8 +112,36 @@ else
   (cd "$WORK_DIR/dex" && jar uf "$WORK_DIR/unsigned.apk" classes*.dex)
 fi
 
+# 5a. Package ARM64 JNI and llama.cpp shared libraries.
+NATIVE_LIB_DIR="$ROOT_DIR/android-src/native/arm64-v8a"
+NATIVE_BUILD_LIB="$ROOT_DIR/android-src/native/arm64-v8a/libkitta_native.so"
+APK_NATIVE_DIR="$WORK_DIR/native/lib/arm64-v8a"
+
+mkdir -p "$APK_NATIVE_DIR"
+
+for lib in libggml-base.so libggml-cpu.so libggml.so libllama.so libmtmd.so; do
+  if [ ! -f "$NATIVE_LIB_DIR/$lib" ]; then
+    echo "Missing native dependency: $NATIVE_LIB_DIR/$lib" >&2
+    exit 1
+  fi
+  cp "$NATIVE_LIB_DIR/$lib" "$APK_NATIVE_DIR/"
+done
+
+if [ ! -f "$NATIVE_BUILD_LIB" ]; then
+  echo "Missing JNI library: $NATIVE_BUILD_LIB" >&2
+  exit 1
+fi
+
+cp "$NATIVE_BUILD_LIB" "$APK_NATIVE_DIR/"
+
+if command -v zip >/dev/null 2>&1; then
+  (cd "$WORK_DIR/native" && zip -q -u "$WORK_DIR/unsigned.apk" lib/arm64-v8a/*.so)
+else
+  (cd "$WORK_DIR/native" && jar uf "$WORK_DIR/unsigned.apk" lib/arm64-v8a/*.so)
+fi
+
 # 5b. aapt2 on Windows emits asset entries with '\' separators, which
-# Android's AssetManager cannot resolve — normalize them to '/' before
+# Android's AssetManager cannot resolve â€” normalize them to '/' before
 # alignment and signing. No-op on Linux/macOS builds.
 PYTHON_BIN=""
 for candidate in python3 python py; do
@@ -125,7 +153,7 @@ done
 if [ -n "$PYTHON_BIN" ]; then
   "$PYTHON_BIN" "$ROOT_DIR/scripts/normalize-apk-paths.py" "$WORK_DIR/unsigned.apk"
 else
-  echo "warning: python not found — skipping APK entry-name normalization" >&2
+  echo "warning: python not found â€” skipping APK entry-name normalization" >&2
 fi
 
 # 6. Zipalign on 4-byte boundary
@@ -159,3 +187,5 @@ fi
 # 8. Verify APK signature
 "$APKSIGNER" verify --verbose "$ROOT_DIR/kitta-mobile-ai.apk"
 ls -lh "$ROOT_DIR/kitta-mobile-ai.apk"
+
+

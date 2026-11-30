@@ -11,7 +11,7 @@ export function isSupportedKnowledgeFile(name: string): boolean {
 }
 
 // A chunk boundary must never land between an Indic base consonant and its
-// combining marks (virama, vowel signs, nukta) — that would split a syllable
+// combining marks (virama, vowel signs, nukta) â€” that would split a syllable
 // cluster mid-grapheme and degrade retrieval/embedding quality.
 const INDIC_MARK_RE = /[\u0900-\u097F\u0C80-\u0CFF]/;
 const COMBINING_MARK_RE = /[\u093C-\u094D\u0951-\u0954\u0962-\u0963\u0CBC-\u0CBD\u0CBE-\u0CC4\u0CC6-\u0CC8\u0CCA-\u0CCD\u0CD5-\u0CD6]/;
@@ -98,8 +98,8 @@ const STOPWORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'were',
   'have', 'has', 'had', 'not', 'but', 'you', 'your', 'can', 'will', 'what', 'how',
   // Common Kannada & Hindi function words
-  'ಮತ್ತು', 'ಅಥವಾ', 'ಇದು', 'ಅದು', 'ಒಂದು', 'ಆಗಿದೆ', 'ಇದೆ',
-  'और', 'या', 'यह', 'वह', 'एक', 'है', 'हैं', 'को', 'के', 'का', 'की', 'में', 'से', 'पर',
+  'à²®à²¤à³à²¤à³', 'à²…à²¥à²µà²¾', 'à²‡à²¦à³', 'à²…à²¦à³', 'à²’à²‚à²¦à³', 'à²†à²—à²¿à²¦à³†', 'à²‡à²¦à³†',
+  'à¤”à¤°', 'à¤¯à¤¾', 'à¤¯à¤¹', 'à¤µà¤¹', 'à¤à¤•', 'à¤¹à¥ˆ', 'à¤¹à¥ˆà¤‚', 'à¤•à¥‹', 'à¤•à¥‡', 'à¤•à¤¾', 'à¤•à¥€', 'à¤®à¥‡à¤‚', 'à¤¸à¥‡', 'à¤ªà¤°',
 ]);
 
 // Full Unicode Indic-aware tokenizer preserving Kannada (U+0C80-0CFF), Devanagari (U+0900-097F), and Latin
@@ -187,7 +187,7 @@ export function searchKnowledgeIndex(
 
 /**
  * Deterministic inventory of indexed knowledge documents.
- * Returns a Markdown listing built ONLY from real chunk metadata — the LLM
+ * Returns a Markdown listing built ONLY from real chunk metadata â€” the LLM
  * is never asked to invent a file list. Returns null when the query is not
  * an inventory/list/count request.
  */
@@ -196,34 +196,63 @@ export function answerKnowledgeInventoryQuestion(
   chunks: KnowledgeChunk[],
 ): string | null {
   const q = query.trim();
-  if (!q || q.length > 200) return null;
+  if (!q || q.length > 220) return null;
 
   const asksInventory =
-    /\b(list|show|display|enumerate|what are|which|count|how many)\b[^?]*\b(knowledge|documents?|files?|items?|sources?|index|kb)\b/i.test(q) ||
-    /\bknowledge\s*(base|index)?\b[^?]*\b(list|contents?|items?|files?|documents?)\b/i.test(q) ||
-    /\b(what|which)\s+(files|documents|items|sources)\s+(do you have|are (in|indexed|loaded|available)|have you indexed)/i.test(q) ||
-    /\blist\s+(all\s+)?(the\s+)?(knowledge|documents|files|indexed|items)/i.test(q);
+    /\b(inventory|catalogue|catalog)\b/i.test(q) ||
+    (/\b(list|show|display|enumerate|what(?:'s| is| are)|which|count|how many|find|get)\b/i.test(q) &&
+      /\b(knowledge(?:\s*(?:base|index))?|kb|indexed|documents?|docs|files?|items?|sources?)\b/i.test(q) &&
+      !/\b(summarize|explain|content of|about|inside|read)\b/i.test(q));
 
   if (!asksInventory) return null;
 
-  // Unique sources with chunk counts, sorted for stable output.
   const bySource = new Map<string, number>();
   for (const c of chunks) {
     bySource.set(c.source, (bySource.get(c.source) || 0) + 1);
   }
-  const sources = [...bySource.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  let sources = [...bySource.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 
-  if (sources.length === 0) {
+  // Optional extension filter (e.g., ".txt", "txt files", "pdf")
+  const extMatch =
+    q.match(/\.([a-z0-9]{2,8})\b/i) ||
+    q.match(/\b(txt|md|markdown|pdf|docx|xlsx|pptx|json|csv|html)\s+(?:files?|docs?|documents?)\b/i);
+  const extFilter = extMatch ? `.${extMatch[1].toLowerCase()}` : null;
+  if (extFilter) {
+    sources = sources.filter(([src]) => src.toLowerCase().endsWith(extFilter));
+  }
+
+  // Optional explicit folder/path qualifier after "in/from/under/inside [knowledge base|folder]"
+  const scopeMatch = q.match(
+    /\b(?:in|from|under|inside)\s+(?:the\s+|my\s+)?(?:knowledge\s*(?:base|index)\s+|kb\s+|folder\s+|directory\s+)?([a-z0-9._/-]+)\s*[?.!]*$/i,
+  );
+  const ignoreScopes = new Set(['knowledge', 'base', 'index', 'kb', 'it', 'there', 'here', 'folder', 'directory']);
+  const folderFilter =
+    scopeMatch && !ignoreScopes.has(scopeMatch[1].toLowerCase()) ? scopeMatch[1].toLowerCase() : null;
+  if (folderFilter) {
+    sources = sources.filter(([src]) => src.toLowerCase().includes(folderFilter));
+  }
+
+  if (bySource.size === 0) {
     return (
-      'Your Knowledge index is currently **empty** — no documents have been indexed yet.\n\n' +
-      'Open the **Knowledge** tab and use **Add folder** or **Import files** to index documents.'
+      'Your Knowledge index is currently **empty** ? no documents have been indexed yet.\n\n' +
+      'Open the **Knowledge** tab and use **Add files** or **Add folder** to index documents.'
     );
   }
 
-  const lines = sources.map(([src, count]) => `- **${src}** — ${count} chunk${count === 1 ? '' : 's'}`);
+  if (sources.length === 0) {
+    const filterDesc = [extFilter, folderFilter].filter(Boolean).join(' ');
+    const available = [...bySource.keys()].sort().map((s) => `\`${s}\``).join(', ');
+    return (
+      `No indexed documents matched **${filterDesc}**.\n\n` +
+      `Currently indexed (${bySource.size}): ${available}`
+    );
+  }
+
+  const totalMatchingChunks = sources.reduce((sum, [, n]) => sum + n, 0);
+  const lines = sources.map(([src, count]) => `- **${src}** ? ${count} chunk${count === 1 ? '' : 's'}`);
   return (
-    `### Indexed Knowledge Base — ${sources.length} document${sources.length === 1 ? '' : 's'} ` +
-    `(${chunks.length} chunks total)\n\n${lines.join('\n')}`
+    `### Indexed Knowledge Base ? ${sources.length} document${sources.length === 1 ? '' : 's'} ` +
+    `(${totalMatchingChunks} chunks total)\n\n${lines.join('\n')}`
   );
 }
 
@@ -252,3 +281,4 @@ export function formatKnowledgeEvidence(
       .join('\n\n');
   return {context, refs};
 }
+
