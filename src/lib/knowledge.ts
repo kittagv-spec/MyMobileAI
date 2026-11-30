@@ -2,7 +2,7 @@ import type {KnowledgeChunk, KnowledgeHit} from '../types';
 import {liteParseFile} from './liteparse';
 
 export const SUPPORTED_TEXT_EXT =
-  /\.(txt|md|markdown|log|json|ya?ml|xml|html?|css|scss|js|mjs|jsx|ts|tsx|py|java|kt|kts|swift|c|h|cpp|hpp|rs|go|rb|php|sh|bash|sql|csv|tsv|ini|toml|gradle|properties)$/i;
+  /\.(txt|md|markdown|log|json|ya?ml|xml|html?|svg|css|scss|js|mjs|jsx|ts|tsx|py|java|kt|kts|swift|c|h|cpp|hpp|cs|rs|go|rb|php|sh|bash|bat|ps1|sql|csv|tsv|ini|toml|conf|cfg|env|gradle|properties|rtf|tex|rst|dart|lua|r|vue|svelte|scala|pl)$/i;
 
 export const MAX_FILE_BYTES = 12 * 1024 * 1024; // 12 MB per file
 

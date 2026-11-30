@@ -17,12 +17,14 @@ export const DEFAULT_SYSTEM_PROMPT =
 export const DEFAULT_GEN_SETTINGS: GenerationSettings = {
   temperature: 0.15,
   topP: 0.9,
-  maxTokens: 1024,
-  repetitionPenalty: 1.05,
-  contextLimit: 4096,
+  maxTokens: 768,
+  repetitionPenalty: 1.0,
+  contextLimit: 2048,
 };
 
 export const DEFAULT_WEB_SETTINGS: WebSearchSettings = {
+  portal: 'auto',
+  proxyBaseUrl: '',
   topic: 'general',
   depth: 'advanced',
 };
@@ -66,21 +68,50 @@ Welcome to your cross-platform local workspace with LiteParse document extractio
   },
 ];
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+
+export function resetDatabaseConnectionForTest(): void {
+  cachedDbPromise = null;
+}
+
 function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_KV)) {
-        db.createObjectStore(STORE_KV);
-      }
-      if (!db.objectStoreNames.contains(STORE_FILES)) {
-        db.createObjectStore(STORE_FILES, {keyPath: 'path'});
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+  if (cachedDbPromise) {
+    return cachedDbPromise;
+  }
+  const promise = new Promise<IDBDatabase>((resolve, reject) => {
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_KV)) {
+          db.createObjectStore(STORE_KV);
+        }
+        if (!db.objectStoreNames.contains(STORE_FILES)) {
+          db.createObjectStore(STORE_FILES, {keyPath: 'path'});
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          if (cachedDbPromise === promise) cachedDbPromise = null;
+        };
+        db.onclose = () => {
+          if (cachedDbPromise === promise) cachedDbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        if (cachedDbPromise === promise) cachedDbPromise = null;
+        reject(req.error);
+      };
+    } catch (err) {
+      if (cachedDbPromise === promise) cachedDbPromise = null;
+      reject(err);
+    }
   });
+  cachedDbPromise = promise;
+  return promise;
 }
 
 export async function idbGet<T>(key: string): Promise<T | undefined> {
@@ -97,17 +128,49 @@ export async function idbGet<T>(key: string): Promise<T | undefined> {
   }
 }
 
-export async function idbSet<T>(key: string, value: T): Promise<void> {
+export interface IdbSetOptions {
+  throwOnError?: boolean;
+}
+
+function normalizeStorageError(err: unknown, fallbackMessage: string): Error {
+  if (err instanceof Error) return err;
+  if (err && typeof err === 'object' && 'message' in err) {
+    const e = new Error(String((err as {message?: unknown}).message || fallbackMessage));
+    if ('name' in err && typeof (err as {name?: unknown}).name === 'string') {
+      e.name = (err as {name: string}).name;
+    }
+    return e;
+  }
+  return new Error(err ? String(err) : fallbackMessage);
+}
+
+export async function idbSet<T>(key: string, value: T, options?: IdbSetOptions): Promise<void> {
   try {
     const db = await openDatabase();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_KV, 'readwrite');
-      tx.objectStore(STORE_KV).put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      const req = tx.objectStore(STORE_KV).put(value, key);
+      let settled = false;
+      const fail = (err: unknown, fallback: string) => {
+        if (settled) return;
+        settled = true;
+        reject(normalizeStorageError(err, fallback));
+      };
+      req.onerror = () => fail(req.error, `Failed to write "${key}" to IndexedDB`);
+      tx.oncomplete = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      tx.onerror = () => fail(tx.error, `IndexedDB transaction failed while saving "${key}"`);
+      tx.onabort = () =>
+        fail(tx.error, `IndexedDB transaction aborted while saving "${key}" (possible storage quota exceeded)`);
     });
-  } catch {
-    // Ignore storage quota errors gracefully
+  } catch (err) {
+    if (options?.throwOnError) {
+      throw normalizeStorageError(err, `Failed to persist "${key}" in IndexedDB`);
+    }
+    // Non-critical writes (e.g. session cache / flags) fail gracefully
   }
 }
 
@@ -141,6 +204,7 @@ export async function saveVaultFile(file: WorkspaceFile): Promise<void> {
     tx.objectStore(STORE_FILES).put(file);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB vault write aborted'));
   });
 }
 
@@ -151,6 +215,7 @@ export async function deleteVaultFile(path: string): Promise<void> {
     tx.objectStore(STORE_FILES).delete(path);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB vault delete aborted'));
   });
 }
 
@@ -172,37 +237,59 @@ export async function loadKnowledgeChunks(): Promise<KnowledgeChunk[]> {
 }
 
 export async function saveKnowledgeChunks(chunks: KnowledgeChunk[]): Promise<void> {
-  await idbSet('knowledge_chunks', chunks);
+  await idbSet('knowledge_chunks', chunks, {throwOnError: true});
+}
+
+export function safeStorageGet(key: string): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function safeStorageSet(key: string, value: string): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeGenSettings(raw: Partial<GenerationSettings> | null | undefined): GenerationSettings {
+  return {
+    temperature: clampNum(raw?.temperature, 0, 2, DEFAULT_GEN_SETTINGS.temperature),
+    topP: clampNum(raw?.topP, 0.05, 1, DEFAULT_GEN_SETTINGS.topP),
+    maxTokens: Math.round(clampNum(raw?.maxTokens, 32, 4096, DEFAULT_GEN_SETTINGS.maxTokens)),
+    repetitionPenalty: clampNum(raw?.repetitionPenalty, 0.8, 2, DEFAULT_GEN_SETTINGS.repetitionPenalty),
+    contextLimit: Math.round(clampNum(raw?.contextLimit, 512, 8192, DEFAULT_GEN_SETTINGS.contextLimit)),
+  };
 }
 
 export function loadSystemPrompt(): string {
-  return localStorage.getItem('kitta_system_prompt') || DEFAULT_SYSTEM_PROMPT;
+  return safeStorageGet('kitta_system_prompt') || DEFAULT_SYSTEM_PROMPT;
 }
 
 export function saveSystemPrompt(value: string): void {
-  localStorage.setItem('kitta_system_prompt', value);
+  safeStorageSet('kitta_system_prompt', value);
 }
 
 export function loadMemoryNotes(): string {
-  return localStorage.getItem('kitta_memory_notes') || '';
+  return safeStorageGet('kitta_memory_notes') || '';
 }
 
 export function saveMemoryNotes(value: string): void {
-  localStorage.setItem('kitta_memory_notes', value);
+  safeStorageSet('kitta_memory_notes', value);
 }
 
 export function loadGenSettings(): GenerationSettings {
   try {
-    const raw = localStorage.getItem('kitta_gen_settings');
+    const raw = safeStorageGet('kitta_gen_settings');
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<GenerationSettings>;
-      return {
-        temperature: clampNum(parsed.temperature, 0, 2, DEFAULT_GEN_SETTINGS.temperature),
-        topP: clampNum(parsed.topP, 0.05, 1, DEFAULT_GEN_SETTINGS.topP),
-        maxTokens: Math.round(clampNum(parsed.maxTokens, 32, 4096, DEFAULT_GEN_SETTINGS.maxTokens)),
-        repetitionPenalty: clampNum(parsed.repetitionPenalty, 0.8, 2, DEFAULT_GEN_SETTINGS.repetitionPenalty),
-        contextLimit: Math.round(clampNum(parsed.contextLimit, 512, 8192, DEFAULT_GEN_SETTINGS.contextLimit)),
-      };
+      return sanitizeGenSettings(JSON.parse(raw) as Partial<GenerationSettings>);
     }
   } catch {
     // Fallback to defaults
@@ -211,15 +298,22 @@ export function loadGenSettings(): GenerationSettings {
 }
 
 export function saveGenSettings(settings: GenerationSettings): void {
-  localStorage.setItem('kitta_gen_settings', JSON.stringify(settings));
+  safeStorageSet('kitta_gen_settings', JSON.stringify(sanitizeGenSettings(settings)));
 }
 
 export function loadWebSettings(): WebSearchSettings {
   try {
-    const raw = localStorage.getItem('kitta_web_settings');
+    const raw = safeStorageGet('kitta_web_settings');
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<WebSearchSettings>;
+      const validPortals = ['auto', 'tavily', 'serper', 'brave', 'searxng', 'public-web'];
+      const portal =
+        typeof parsed.portal === 'string' && validPortals.includes(parsed.portal)
+          ? (parsed.portal as WebSearchSettings['portal'])
+          : DEFAULT_WEB_SETTINGS.portal;
       return {
+        portal,
+        proxyBaseUrl: typeof parsed.proxyBaseUrl === 'string' ? parsed.proxyBaseUrl.trim() : '',
         topic: parsed.topic === 'news' || parsed.topic === 'finance' ? parsed.topic : 'general',
         depth: parsed.depth === 'basic' ? 'basic' : 'advanced',
       };
@@ -231,7 +325,7 @@ export function loadWebSettings(): WebSearchSettings {
 }
 
 export function saveWebSettings(settings: WebSearchSettings): void {
-  localStorage.setItem('kitta_web_settings', JSON.stringify(settings));
+  safeStorageSet('kitta_web_settings', JSON.stringify(settings));
 }
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {

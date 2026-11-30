@@ -1,5 +1,6 @@
 import React, {useState} from 'react';
 import {Check, Copy} from 'lucide-react';
+import {sanitizeHttpUrl} from '../lib/tools';
 
 interface MarkdownMessageProps {
   content: string;
@@ -39,8 +40,8 @@ const CodeBlock: React.FC<{lang: string; code: string}> = ({lang, code}) => {
 };
 
 function renderInline(text: string): React.ReactNode[] {
-  // Split inline code, bold, and citation labels [W1]/[K1] safely without dangerouslySetInnerHTML
-  const regex = /(`[^`]+`|\*\*[^*]+\*\*|\[(?:W|K)\d+\])/g;
+  // Split inline code, Markdown links, bold, italic, and citation labels [W1]/[K1] safely
+  const regex = /(`[^`]+`|\[[^\]\n]+\]\([^)\n]+\)|\*\*[^*]+\*\*|\*[^*\n]+\*|\[(?:W|K)\d+\])/g;
   const parts = text.split(regex);
   return parts.map((part, idx) => {
     if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
@@ -53,11 +54,37 @@ function renderInline(text: string): React.ReactNode[] {
         </code>
       );
     }
+    const linkMatch = part.match(/^\[([^\]\n]+)\]\(([^)\n]+)\)$/);
+    if (linkMatch) {
+      const label = linkMatch[1];
+      const safeUrl = sanitizeHttpUrl(linkMatch[2]);
+      if (safeUrl) {
+        return (
+          <a
+            key={idx}
+            href={safeUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-teal-700 dark:text-teal-400 underline underline-offset-2 hover:opacity-80 break-all"
+          >
+            {label}
+          </a>
+        );
+      }
+      return <React.Fragment key={idx}>{label}</React.Fragment>;
+    }
     if (part.startsWith('**') && part.endsWith('**') && part.length >= 4) {
       return (
         <strong key={idx} className="font-semibold text-slate-950 dark:text-white">
           {part.slice(2, -2)}
         </strong>
+      );
+    }
+    if (part.startsWith('*') && part.endsWith('*') && part.length >= 3 && !part.startsWith('**')) {
+      return (
+        <em key={idx} className="italic">
+          {part.slice(1, -1)}
+        </em>
       );
     }
     if (/^\[(?:W|K)\d+\]$/.test(part)) {
@@ -76,7 +103,7 @@ function renderInline(text: string): React.ReactNode[] {
 
 export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({content}) => {
   const segments: Array<{type: 'text' | 'code'; lang?: string; body: string}> = [];
-  const fenceRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+  const fenceRegex = /```([^\r\n`]*)\r?\n([\s\S]*?)```/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
 
@@ -84,12 +111,29 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({content}) => {
     if (match.index > lastIdx) {
       segments.push({type: 'text', body: content.slice(lastIdx, match.index)});
     }
-    segments.push({type: 'code', lang: match[1] || 'text', body: match[2].replace(/\n$/, '')});
+    segments.push({
+      type: 'code',
+      lang: match[1].trim() || 'text',
+      body: match[2].replace(/\r?\n$/, ''),
+    });
     lastIdx = match.index + match[0].length;
   }
 
   if (lastIdx < content.length) {
-    segments.push({type: 'text', body: content.slice(lastIdx)});
+    const tail = content.slice(lastIdx);
+    const unclosedFence = tail.match(/```([^\r\n`]*)\r?\n([\s\S]*)$/);
+    if (unclosedFence && unclosedFence.index !== undefined) {
+      if (unclosedFence.index > 0) {
+        segments.push({type: 'text', body: tail.slice(0, unclosedFence.index)});
+      }
+      segments.push({
+        type: 'code',
+        lang: unclosedFence[1].trim() || 'text',
+        body: unclosedFence[2].replace(/\r?\n$/, ''),
+      });
+    } else {
+      segments.push({type: 'text', body: tail});
+    }
   }
 
   return (
@@ -106,6 +150,9 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({content}) => {
               const trimmed = line.trim();
               if (!trimmed) return <div key={lineIdx} className="h-1.5" />;
 
+              if (/^([-*_]){3,}$/.test(trimmed)) {
+                return <hr key={lineIdx} className="my-2 border-slate-200 dark:border-slate-800" />;
+              }
               if (/^###\s+/.test(trimmed)) {
                 return (
                   <h4 key={lineIdx} className="text-sm font-bold text-slate-900 dark:text-slate-100 pt-1.5">

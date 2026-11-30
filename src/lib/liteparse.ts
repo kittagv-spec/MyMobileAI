@@ -34,15 +34,50 @@ export function normalizeUnicodeText(raw: string): string {
     .normalize('NFC');
 }
 
-function decodeXmlEntities(xmlText: string): string {
+function safeFromCodePoint(cp: number, fallback: string): string {
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+    return fallback;
+  }
+  try {
+    return String.fromCodePoint(cp);
+  } catch {
+    return fallback;
+  }
+}
+
+export function decodeXmlEntities(xmlText: string): string {
   return xmlText
-    .replace(/&amp;/g, '&')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#x([0-9a-fA-F]+);/g, (full, hex) => safeFromCodePoint(parseInt(hex, 16), full))
+    .replace(/&#(\d+);/g, (full, dec) => safeFromCodePoint(parseInt(dec, 10), full))
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
+    .replace(/&amp;/g, '&');
+}
+
+async function safeDecompressBytes(
+  compressed: Uint8Array,
+  format: 'deflate' | 'deflate-raw',
+): Promise<ArrayBuffer> {
+  const ds = new DecompressionStream(format);
+  const writer = ds.writable.getWriter();
+  const readPromise = new Response(ds.readable).arrayBuffer();
+  const writePromise = (async () => {
+    try {
+      await writer.write(new Uint8Array(compressed));
+      await writer.close();
+    } catch {
+      try {
+        await writer.abort();
+      } catch {
+        // Ignore abort errors on already-errored stream
+      }
+    }
+  })();
+  const [outBuf] = await Promise.all([readPromise, writePromise]);
+  return outBuf;
 }
 
 // Lightweight ZIP reader using native DecompressionStream('deflate-raw') — works on iOS Safari & Android Chrome offline
@@ -97,11 +132,7 @@ async function extractZipEntries(
       entries.set(name, decoder.decode(compressed));
     } else if (method === 8 && typeof DecompressionStream !== 'undefined') {
       try {
-        const ds = new DecompressionStream('deflate-raw');
-        const writer = ds.writable.getWriter();
-        void writer.write(compressed);
-        void writer.close();
-        const decompressed = await new Response(ds.readable).arrayBuffer();
+        const decompressed = await safeDecompressBytes(compressed, 'deflate-raw');
         entries.set(name, decoder.decode(decompressed));
       } catch {
         // Skip corrupt entry
@@ -120,19 +151,40 @@ async function parseDocx(buffer: ArrayBuffer): Promise<string> {
   const docXml = entries.get('word/document.xml');
   if (!docXml) throw new Error('DOCX document.xml not found.');
 
-  // Preserve paragraph and table cell layout while keeping Kannada & Devanagari Unicode intact
-  const withStructure = docXml
-    .replace(/<w:tab\b[^>]*\/>/g, '\t')
-    .replace(/<w:br\b[^>]*\/>/g, '\n')
-    .replace(/<\/w:tc>/g, ' | ')
-    .replace(/<\/w:tr>/g, '\n')
-    .replace(/<\/w:p>/g, '\n')
-    .replace(/<[^>]+>/g, '');
+  const partNum = (name: string) => {
+    const m = name.match(/(\d+)\.xml$/i);
+    return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+  };
+  const headerXmls = [...entries.keys()]
+    .filter((k) => /^word\/header\d+\.xml$/i.test(k))
+    .sort((a, b) => partNum(a) - partNum(b))
+    .map((k) => entries.get(k) || '');
+  const footerXmls = [...entries.keys()]
+    .filter((k) => /^word\/footer\d+\.xml$/i.test(k))
+    .sort((a, b) => partNum(a) - partNum(b))
+    .map((k) => entries.get(k) || '');
 
-  return normalizeUnicodeText(decodeXmlEntities(withStructure))
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  const extractWordXml = (xml: string) =>
+    normalizeUnicodeText(
+      decodeXmlEntities(
+        xml
+          .replace(/<w:tab\b[^>]*\/>/g, '\t')
+          .replace(/<w:br\b[^>]*\/>/g, '\n')
+          .replace(/<\/w:tc>/g, ' | ')
+          .replace(/<\/w:tr>/g, '\n')
+          .replace(/<\/w:p>/g, '\n')
+          .replace(/<[^>]+>/g, ''),
+      ),
+    )
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+  // Preserve header, body, and footer layout while keeping Kannada & Devanagari Unicode intact
+  return [...headerXmls, docXml, ...footerXmls]
+    .map(extractWordXml)
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 async function parseXlsx(buffer: ArrayBuffer): Promise<string> {
@@ -151,9 +203,13 @@ async function parseXlsx(buffer: ArrayBuffer): Promise<string> {
     }
   }
 
+  const extractSheetNum = (name: string): number => {
+    const m = name.match(/sheet(\d+)\.xml$/i);
+    return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+  };
   const sheetNames = [...entries.keys()]
     .filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k))
-    .sort();
+    .sort((a, b) => extractSheetNum(a) - extractSheetNum(b));
 
   const sections: string[] = [];
   for (const sheetName of sheetNames) {
@@ -209,16 +265,101 @@ function decodePdfUtf16BeHex(hex: string): string {
   return out;
 }
 
+function extractPdfOperatorsFromStream(content: string, extracted: string[]): void {
+  const hexMatches = content.match(/<FEFF[0-9A-Fa-f\s]+>/g) || [];
+  for (const hm of hexMatches) {
+    const decoded = decodePdfUtf16BeHex(hm.slice(1, -1));
+    if (decoded.trim()) extracted.push(decoded.trim());
+  }
+
+  const tjMatches = content.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g) || [];
+  for (const m of tjMatches) {
+    const inner = m
+      .replace(/\)\s*Tj$/, '')
+      .slice(1)
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '')
+      .replace(/\\([()\\])/g, '$1');
+    if (inner.trim()) extracted.push(inner.trim());
+  }
+
+  const tjArrayMatches = content.match(/\[([\s\S]*?)\]\s*TJ/g) || [];
+  for (const arr of tjArrayMatches) {
+    const parts: string[] = [];
+    const litRx = /\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
+    let match: RegExpExecArray | null;
+    while ((match = litRx.exec(arr)) !== null) {
+      parts.push(match[1].replace(/\\([()\\])/g, '$1'));
+    }
+    const joined = parts.join('').trim();
+    if (joined) extracted.push(joined);
+  }
+}
+
+async function inflatePdfStreams(bytes: Uint8Array): Promise<string[]> {
+  if (typeof DecompressionStream === 'undefined') return [];
+  const latin1 = new TextDecoder('latin1').decode(bytes);
+  const inflated: string[] = [];
+  let pos = 0;
+  let count = 0;
+
+  while (pos < latin1.length && count < 80) {
+    const streamIdx = latin1.indexOf('stream', pos);
+    if (streamIdx < 0) break;
+    let dataStart = streamIdx + 6;
+    if (latin1[dataStart] === '\r' && latin1[dataStart + 1] === '\n') dataStart += 2;
+    else if (latin1[dataStart] === '\n' || latin1[dataStart] === '\r') dataStart += 1;
+    else {
+      pos = dataStart;
+      continue;
+    }
+
+    const endIdx = latin1.indexOf('endstream', dataStart);
+    if (endIdx < 0) break;
+
+    let dataEnd = endIdx;
+    while (dataEnd > dataStart && (latin1[dataEnd - 1] === '\n' || latin1[dataEnd - 1] === '\r')) {
+      dataEnd--;
+    }
+
+    const slice = bytes.subarray(dataStart, dataEnd);
+    pos = endIdx + 9;
+    count++;
+
+    if (slice.length > 4 && slice.length < 2 * 1024 * 1024) {
+      for (const fmt of ['deflate', 'deflate-raw'] as const) {
+        try {
+          const outBuf = await safeDecompressBytes(slice, fmt);
+          const decoded = new TextDecoder('latin1').decode(outBuf);
+          if (/Tj|TJ|<FEFF/i.test(decoded)) {
+            inflated.push(decoded);
+            break;
+          }
+        } catch {
+          // Try next format or skip non-flate stream
+        }
+      }
+    }
+  }
+
+  return inflated;
+}
+
 async function parsePdfLite(buffer: ArrayBuffer): Promise<{text: string; warnings: string[]}> {
   const warnings: string[] = [];
   const bytes = new Uint8Array(buffer);
 
-  // Attempt dynamic pdf.js extraction if online for highest fidelity on Kannada/Devanagari CMap PDFs
+  // Attempt dynamic pdf.js extraction if online (disable cross-origin worker so WebView https://kitta.local/ never throws)
   try {
     const pdfjsUrl: string = 'https://esm.run/pdfjs-dist@4.8.69/build/pdf.mjs';
     const pdfjs = (await import(/* @vite-ignore */ pdfjsUrl)) as {
       GlobalWorkerOptions: {workerSrc: string};
-      getDocument: (src: {data: Uint8Array; useWorkerFetch?: boolean}) => {
+      getDocument: (src: {
+        data: Uint8Array;
+        disableWorker?: boolean;
+        useWorkerFetch?: boolean;
+        isEvalSupported?: boolean;
+      }) => {
         promise: Promise<{
           numPages: number;
           getPage: (n: number) => Promise<{
@@ -227,9 +368,18 @@ async function parsePdfLite(buffer: ArrayBuffer): Promise<{text: string; warning
         }>;
       };
     };
-    pdfjs.GlobalWorkerOptions.workerSrc =
-      'https://esm.run/pdfjs-dist@4.8.69/build/pdf.worker.mjs';
-    const doc = await pdfjs.getDocument({data: bytes}).promise;
+    const isNativeHost =
+      typeof window !== 'undefined' && window.location.hostname === 'kitta.local';
+    if (!isNativeHost) {
+      pdfjs.GlobalWorkerOptions.workerSrc =
+        'https://esm.run/pdfjs-dist@4.8.69/build/pdf.worker.mjs';
+    }
+    const doc = await pdfjs.getDocument({
+      data: bytes,
+      disableWorker: isNativeHost,
+      useWorkerFetch: false,
+      isEvalSupported: false,
+    }).promise;
     const pages: string[] = [];
     const maxPages = Math.min(doc.numPages, 60);
     for (let p = 1; p <= maxPages; p++) {
@@ -249,28 +399,24 @@ async function parsePdfLite(buffer: ArrayBuffer): Promise<{text: string; warning
       return {text: normalizeUnicodeText(pages.join('\n\n')), warnings};
     }
   } catch {
-    warnings.push('Used offline LiteParse PDF stream extractor (connect online once for complex CMap fonts).');
+    warnings.push('Used offline LiteParse PDF stream extractor.');
   }
 
-  // Offline fallback: extract UTF-16BE hex strings and literal text operators while preserving Indic Unicode
+  // Offline fallback: inflate compressed FlateDecode streams + scan raw operators & Indic Unicode
   const latin1 = new TextDecoder('latin1').decode(bytes);
   const extracted: string[] = [];
+  extractPdfOperatorsFromStream(latin1, extracted);
 
-  const hexMatches = latin1.match(/<FEFF[0-9A-Fa-f\s]+>/g) || [];
-  for (const hm of hexMatches) {
-    const decoded = decodePdfUtf16BeHex(hm.slice(1, -1));
-    if (decoded.trim()) extracted.push(decoded.trim());
-  }
-
-  const tjMatches = latin1.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g) || [];
-  for (const m of tjMatches) {
-    const inner = m.replace(/\)\s*Tj$/, '').slice(1).replace(/\\([()\\])/g, '$1');
-    if (inner.trim()) extracted.push(inner.trim());
+  const inflatedStreams = await inflatePdfStreams(bytes);
+  for (const s of inflatedStreams) {
+    extractPdfOperatorsFromStream(s, extracted);
   }
 
   // Also scan raw UTF-8 Kannada/Devanagari text segments if embedded directly
   const utf8Raw = new TextDecoder('utf-8', {fatal: false}).decode(bytes);
-  const indicRuns = utf8Raw.match(/[\u0900-\u097F\u0C80-\u0CFF][\u0900-\u097F\u0C80-\u0CFF\s0-9.,!?;:\-()]{4,}/g) || [];
+  const indicRuns =
+    utf8Raw.match(/[\u0900-\u097F\u0C80-\u0CFF][\u0900-\u097F\u0C80-\u0CFF\s0-9.,!?;:\-()]{4,}/g) ||
+    [];
   for (const run of indicRuns) {
     extracted.push(run.trim());
   }
@@ -333,11 +479,23 @@ export async function liteParseFile(file: File): Promise<LiteParseResult> {
 
   let text = normalizeUnicodeText(decoded);
   if (name.endsWith('.html') || name.endsWith('.htm')) {
+    text = decodeXmlEntities(
+      text
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(p|div|h[1-6]|li|tr|section|article)>/gi, '\n')
+        .replace(/<[^>]+>/g, ' '),
+    )
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  } else if (name.endsWith('.rtf')) {
     text = text
-      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<\/(p|div|h[1-6]|li|tr|section|article)>/gi, '\n')
-      .replace(/<[^>]+>/g, ' ')
+      .replace(/\\par[d]?/g, '\n')
+      .replace(/\\'[0-9a-fA-F]{2}/g, ' ')
+      .replace(/\\[a-zA-Z]+-?\d*\s?/g, '')
+      .replace(/[{}]/g, '')
       .replace(/[ \t]+/g, ' ')
       .replace(/\n{3,}/g, '\n\n')
       .trim();

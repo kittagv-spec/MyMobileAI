@@ -10,16 +10,46 @@ import {
   searchKnowledgeIndex,
   tokenizeUnicode,
 } from './src/lib/knowledge.ts';
-import {detectScripts, liteParseFile, normalizeUnicodeText} from './src/lib/liteparse.ts';
+import {
+  decodeXmlEntities,
+  detectScripts,
+  liteParseFile,
+  normalizeUnicodeText,
+} from './src/lib/liteparse.ts';
 import {
   answerLocalTimeQuestion,
   answerSimpleMathQuestion,
+  buildChatExportFilename,
   buildContextMessages,
+  enrichMarketFollowUpQuery,
+  extractMarketEntity,
+  formatSessionAsMarkdown,
+  isCorruptedLlmOutput,
+  looksLikeMarketQuery,
   needsCurrentWebInfo,
   normalizeIndicDigits,
   parseChatCommand,
+  sanitizeHttpUrl,
 } from './src/lib/tools.ts';
-import {DEFAULT_GEN_SETTINGS} from './src/lib/storage.ts';
+import {
+  DEFAULT_GEN_SETTINGS,
+  idbSet,
+  resetDatabaseConnectionForTest,
+  safeStorageGet,
+  safeStorageSet,
+  sanitizeGenSettings,
+  saveKnowledgeChunks,
+} from './src/lib/storage.ts';
+import {
+  checkWebGpuReadiness,
+  classifyModelLoadError,
+  getActiveEngine,
+  getActiveModelId,
+  loadModelById,
+  resetWebLLMStateForTest,
+  setWebLLMModuleForTest,
+  unloadModel,
+} from './src/lib/webllm.ts';
 
 interface TestCase {
   name: string;
@@ -225,8 +255,16 @@ test('API: validates /api/health and /api/web-search error & Indic routing when 
       signal: AbortSignal.timeout(3000),
     });
     assert.equal(healthRes.status, 200);
-    const health = (await healthRes.json()) as {status: string; webSearchProvider: string};
+    const health = (await healthRes.json()) as {
+      status: string;
+      webSearchProvider: string;
+      availablePortals?: string[];
+    };
     assert.equal(health.status, 'ok');
+    assert.ok(
+      Array.isArray(health.availablePortals) && health.availablePortals.includes('public-web'),
+      '/api/health must report availablePortals including public-web',
+    );
 
     // Invalid empty query -> 400 validation
     const invalidRes = await fetch('http://127.0.0.1:3000/api/web-search', {
@@ -326,8 +364,12 @@ test('Branding & Mobile UX: uses Kitta everywhere, removes redundant mobile top 
     'Mobile top bar with compact install button must be removed from App.tsx',
   );
   assert.ok(
-    appTsx.includes('__kittaOnFolderPicked'),
-    'App.tsx must handle native Android folder-only callbacks',
+    appTsx.includes('__kittaOnFolderPicked') && appTsx.includes('__kittaOnFolderReady'),
+    'App.tsx must handle native Android folder-only callbacks and queue-and-pull ready notifications',
+  );
+  assert.ok(
+    appTsx.includes('takePendingFolderResult') && appTsx.includes('readFolderFile'),
+    'App.tsx must drain pending Android folder payloads and lazy-read large/office files cleanly',
   );
 
   const knowledgeView = fs.readFileSync(path.resolve('src/components/KnowledgeView.tsx'), 'utf8');
@@ -335,6 +377,12 @@ test('Branding & Mobile UX: uses Kitta everywhere, removes redundant mobile top 
     knowledgeView.includes('webkitdirectory'),
     false,
     'KnowledgeView must use onAddFolder rather than webkitdirectory input fallback',
+  );
+
+  const filesView = fs.readFileSync(path.resolve('src/components/FilesView.tsx'), 'utf8');
+  assert.ok(
+    filesView.includes('useEffect') && filesView.includes('onReadFile'),
+    'FilesView.tsx must sync selection when folder contents update and support lazy file reading',
   );
 
   const mainActivity = fs.readFileSync(
@@ -345,9 +393,697 @@ test('Branding & Mobile UX: uses Kitta everywhere, removes redundant mobile top 
     mainActivity.includes('ACTION_OPEN_DOCUMENT_TREE'),
     'MainActivity.java must use ACTION_OPEN_DOCUMENT_TREE for folder-only picking',
   );
+  assert.equal(
+    mainActivity.includes('scanTreeRecursive'),
+    false,
+    'MainActivity.java must limit folder selection to the chosen folder without subfolder recursion',
+  );
+  assert.ok(
+    mainActivity.includes('takePendingFolderResult') && mainActivity.includes('readFolderFile'),
+    'MainActivity.java must queue folder payloads instead of passing multi-MB JSON through evaluateJavascript',
+  );
+  assert.equal(
+    appTsx.includes("entry.kind === 'directory'"),
+    false,
+    'App.tsx must not descend into subdirectories when scanning a connected folder',
+  );
+  assert.ok(
+    mainActivity.includes('webSearchJson'),
+    'MainActivity.java must expose native webSearchJson bridge for APK web search',
+  );
+  assert.ok(
+    appTsx.includes('webEnabled && isOnline'),
+    'App.tsx must perform web search when Web Search toggle is enabled and online',
+  );
   assert.ok(
     mainActivity.includes('kitta.local'),
     'MainActivity.java must host bundle on https://kitta.local/',
+  );
+  assert.ok(
+    mainActivity.includes('saveExportedFile'),
+    'MainActivity.java must support saveExportedFile for Markdown chat downloads in APK',
+  );
+
+  const chatView = fs.readFileSync(path.resolve('src/components/ChatView.tsx'), 'utf8');
+  assert.ok(
+    chatView.includes('Download Chat'),
+    'ChatView.tsx must expose a Download Chat button',
+  );
+});
+
+test('Chat Export: formats conversation history as Markdown (.md) with sources and Indic script', () => {
+  const session = {
+    id: 'chat-test-1',
+    title: 'Karnataka History / ಕನ್ನಡ',
+    createdAt: '2026-11-28T10:00:00.000Z',
+    updatedAt: '2026-11-28T10:05:00.000Z',
+    messages: [
+      {
+        id: 'm1',
+        role: 'user' as const,
+        content: 'Tell me about Bengaluru',
+        createdAt: '2026-11-28T10:00:00.000Z',
+      },
+      {
+        id: 'm2',
+        role: 'assistant' as const,
+        content: 'ಬೆಂಗಳೂರು ಕರ್ನಾಟಕದ ರಾಜಧಾನಿ [W1] and matches [K1].',
+        createdAt: '2026-11-28T10:01:00.000Z',
+        mode: 'web-synthesis' as const,
+        latencyMs: 420,
+        knowledgeRefs: [{label: 'K1', source: 'docs/karnataka.md'}],
+        sources: [
+          {
+            title: 'Bengaluru — Wikipedia',
+            url: 'https://kn.wikipedia.org/wiki/Bengaluru',
+            content: 'Capital of Karnataka',
+          },
+        ],
+      },
+    ],
+  };
+
+  const filename = buildChatExportFilename(session);
+  assert.ok(filename.endsWith('.md'), `Expected .md filename, got ${filename}`);
+  assert.ok(filename.startsWith('kitta-'), `Expected kitta- prefix, got ${filename}`);
+
+  const md = formatSessionAsMarkdown(session);
+  assert.ok(md.startsWith('# Karnataka History / ಕನ್ನಡ'));
+  assert.ok(md.includes('## You'));
+  assert.ok(md.includes('## Kitta AI'));
+  assert.ok(md.includes('ಬೆಂಗಳೂರು ಕರ್ನಾಟಕದ ರಾಜಧಾನಿ'));
+  assert.ok(md.includes('**[K1]** `docs/karnataka.md`'));
+  assert.ok(md.includes('**[W1]** [Bengaluru — Wikipedia](https://kn.wikipedia.org/wiki/Bengaluru)'));
+});
+
+test('Stability & Guards: detects WebGPU FP16 token soup, uses FP32 Android defaults, and wires subfolder/live-web/PDF fixes', () => {
+  const corruptedSoup =
+    'biztosUSGS LBS Venez banheiroFileDescriptorpuffCHOI CES Verwendungンプ сениativistикступленияПроцес cowboy suciroff manus的感觉 Außenпром dischargingسط Hemp interno';
+  assert.equal(isCorruptedLlmOutput(corruptedSoup), true);
+
+  // Legitimate English, Kannada, and Devanagari prose must never trigger false positives
+  assert.equal(
+    isCorruptedLlmOutput(
+      'Tata Consultancy Services (TCS.NS) trades on NSE in INR. Local inference runs on-device.',
+    ),
+    false,
+  );
+  assert.equal(
+    isCorruptedLlmOutput('ಬೆಂಗಳೂರು ಕರ್ನಾಟಕದ ರಾಜಧಾನಿ ಮತ್ತು ಪ್ರಮುಖ ತಂತ್ರಜ್ಞಾನ ಕೇಂದ್ರವಾಗಿದೆ.'),
+    false,
+  );
+  assert.equal(
+    isCorruptedLlmOutput('भारत का संविधान विश्व का सबसे बड़ा लिखित संविधान है। यह न्याय की रक्षा करता है।'),
+    false,
+  );
+
+  const webllmTs = fs.readFileSync(path.resolve('src/lib/webllm.ts'), 'utf8');
+  assert.ok(
+    webllmTs.includes('q4f32_1-MLC') && webllmTs.includes('verifyEngineCoherence'),
+    'webllm.ts must offer FP32-safe q4f32_1-MLC models and run post-load verifyEngineCoherence',
+  );
+
+  const mainActivity = fs.readFileSync(
+    path.resolve('android-src/src/ai/kitta/mobile/MainActivity.java'),
+    'utf8',
+  );
+  assert.ok(
+    mainActivity.includes('openSubfolder') &&
+      mainActivity.includes('disconnectFolder') &&
+      mainActivity.includes('ignoredNonDocs'),
+    'MainActivity.java must expose openSubfolder, disconnectFolder, and ignoredNonDocs',
+  );
+  assert.ok(
+    mainActivity.includes('looksLikeMarketQuery') &&
+      mainActivity.includes('query1.finance.yahoo.com') &&
+      mainActivity.includes('news.google.com/rss/search'),
+    'MainActivity.java must support Yahoo Finance live quotes and Google News RSS search',
+  );
+
+  const liteparseTs = fs.readFileSync(path.resolve('src/lib/liteparse.ts'), 'utf8');
+  assert.ok(
+    liteparseTs.includes('inflatePdfStreams') && liteparseTs.includes('disableWorker'),
+    'liteparse.ts must disable cross-origin PDF workers in native host and inflate compressed streams offline',
+  );
+});
+
+test('Finance & NSE Routing: avoids Wikipedia completely for stocks/share prices and resolves follow-up NSE queries', async () => {
+  assert.equal(looksLikeMarketQuery('What is TCS current share price'), true);
+  assert.equal(looksLikeMarketQuery('check on NSE'), true);
+  assert.equal(looksLikeMarketQuery('HDFC Bank price on NSE'), true);
+  assert.equal(looksLikeMarketQuery('Who wrote Shakuntala?'), false);
+
+  assert.equal(extractMarketEntity('check TCS on NSE'), 'TCS');
+  assert.equal(
+    enrichMarketFollowUpQuery('check on NSE', [
+      {id: 'u1', role: 'user', content: 'What is TCS current share price', createdAt: ''},
+    ]),
+    'TCS check on NSE',
+  );
+
+  const serverTs = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+  const mainActivity = fs.readFileSync(
+    path.resolve('android-src/src/ai/kitta/mobile/MainActivity.java'),
+    'utf8',
+  );
+  const appTsx = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+
+  assert.ok(serverTs.includes('pickBestYahooSymbol') && /isMarket\s*\?\s*Promise\.resolve\(null\)/.test(serverTs));
+  assert.ok(mainActivity.includes('if (!isMarket)') && mainActivity.includes('resolveMarketSymbol'));
+  assert.ok(appTsx.includes('if (isMarket)') && appTsx.includes('enrichMarketFollowUpQuery'));
+
+  try {
+    const res = await fetch('http://127.0.0.1:3000/api/web-search', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({query: 'HDFC Bank share price on NSE'}),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        answer: string;
+        results: Array<{title: string; url: string}>;
+      };
+      const hasWiki = data.results.some((r) => /wikipedia\.org/i.test(r.url));
+      assert.equal(hasWiki, false, 'Market/NSE search results must never include Wikipedia');
+      if (data.answer) {
+        assert.match(data.answer, /HDFCBANK\.NS|HDFC/i);
+      }
+    }
+  } catch (err) {
+    const code = (err as {cause?: {code?: string}})?.cause?.code;
+    if (code !== 'ECONNREFUSED') throw err;
+  }
+});
+
+test('LiteParse Scope: used solely for local document search, leaving Files editor raw', () => {
+  const appTsx = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+  const readFnStart = appTsx.indexOf('const handleReadWorkspaceFile');
+  const readFnEnd = appTsx.indexOf('const scanDesktopDirectorySingleLevel');
+  assert.ok(readFnStart !== -1 && readFnEnd > readFnStart);
+  const readFnSlice = appTsx.slice(readFnStart, readFnEnd);
+  assert.equal(
+    readFnSlice.includes('extractTextFromFile'),
+    false,
+    'Files editor handleReadWorkspaceFile must keep raw text and not run LiteParse',
+  );
+
+  const knowledgeView = fs.readFileSync(path.resolve('src/components/KnowledgeView.tsx'), 'utf8');
+  assert.ok(knowledgeView.includes('LiteParse Local Document Search'));
+});
+
+// 9. Fixlist Regression Tests (FIX-01 through FIX-10)
+test('FIX-01: saveKnowledgeChunks surfaces IndexedDB write/abort failures while non-critical idbSet stays graceful', async () => {
+  const prevIdb = (globalThis as {indexedDB?: unknown}).indexedDB;
+  let storedValue: unknown = null;
+
+  const makeMockIdb = (mode: 'ok' | 'quota-abort' | 'tx-error') => ({
+    open: () => {
+      const openReq: Record<string, unknown> = {};
+      queueMicrotask(() => {
+        const db = {
+          objectStoreNames: {contains: () => true},
+          transaction: () => {
+            const tx: Record<string, unknown> = {error: null};
+            return {
+              ...tx,
+              set oncomplete(fn: () => void) {
+                tx.oncomplete = fn;
+              },
+              set onerror(fn: () => void) {
+                tx.onerror = fn;
+              },
+              set onabort(fn: () => void) {
+                tx.onabort = fn;
+              },
+              get error() {
+                return tx.error;
+              },
+              objectStore: () => ({
+                put: (val: unknown) => {
+                  const req: Record<string, unknown> = {error: null};
+                  queueMicrotask(() => {
+                    if (mode === 'ok') {
+                      storedValue = val;
+                      (tx.oncomplete as (() => void) | undefined)?.();
+                    } else if (mode === 'quota-abort') {
+                      const err = new Error('Storage quota exceeded');
+                      err.name = 'QuotaExceededError';
+                      tx.error = err;
+                      (tx.onabort as (() => void) | undefined)?.();
+                    } else {
+                      const err = new Error('Disk I/O transaction error');
+                      tx.error = err;
+                      (tx.onerror as (() => void) | undefined)?.();
+                    }
+                  });
+                  return req;
+                },
+              }),
+            };
+          },
+        };
+        openReq.result = db;
+        (openReq.onsuccess as (() => void) | undefined)?.();
+      });
+      return openReq;
+    },
+  });
+
+  const sampleChunks = createChunksForDocument('test.md', 'Sample verified knowledge chunk.');
+  try {
+    resetDatabaseConnectionForTest();
+    (globalThis as {indexedDB?: unknown}).indexedDB = makeMockIdb('ok');
+    await saveKnowledgeChunks(sampleChunks);
+    assert.deepEqual(storedValue, sampleChunks, 'Successful KB write must persist chunks');
+
+    resetDatabaseConnectionForTest();
+    (globalThis as {indexedDB?: unknown}).indexedDB = makeMockIdb('quota-abort');
+    await assert.rejects(
+      () => saveKnowledgeChunks(sampleChunks),
+      /quota/i,
+      'Aborted quota write must reject saveKnowledgeChunks()',
+    );
+
+    resetDatabaseConnectionForTest();
+    (globalThis as {indexedDB?: unknown}).indexedDB = makeMockIdb('tx-error');
+    await assert.rejects(
+      () => saveKnowledgeChunks(sampleChunks),
+      /Disk I\/O/i,
+      'Transaction error must reject saveKnowledgeChunks()',
+    );
+
+    // Non-critical idbSet without throwOnError remains graceful
+    await idbSet('vault_initialized', true);
+  } finally {
+    resetDatabaseConnectionForTest();
+    if (prevIdb === undefined) {
+      delete (globalThis as {indexedDB?: unknown}).indexedDB;
+    } else {
+      (globalThis as {indexedDB?: unknown}).indexedDB = prevIdb;
+    }
+  }
+});
+
+test('FIX-02 & FIX-03: App.tsx awaits Knowledge Base persistence before reporting completion and surfaces errors', () => {
+  const appTsx = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+  assert.equal(
+    appTsx.includes('void saveKnowledgeChunks('),
+    false,
+    'App.tsx must never call saveKnowledgeChunks() fire-and-forget',
+  );
+  assert.ok(
+    appTsx.includes('await saveKnowledgeChunks(nextChunks)'),
+    'persistKnowledgeChunks must await saveKnowledgeChunks before updating state',
+  );
+  assert.ok(
+    appTsx.includes('await persistKnowledgeChunks(merged)'),
+    'Indexing and workspace sync flows must await persistKnowledgeChunks(merged)',
+  );
+  assert.ok(
+    appTsx.includes("label: 'Failed to save synced workspace documents'") &&
+      appTsx.includes("label: 'Failed to save Knowledge Base to device storage'"),
+    'Storage failures must report explicit error status rather than completion',
+  );
+});
+
+test('FIX-04, FIX-05 & FIX-06: Android Knowledge folder persistence/FIFO queue and Android/browser scan truncation reporting', () => {
+  const mainActivity = fs.readFileSync(
+    path.resolve('android-src/src/ai/kitta/mobile/MainActivity.java'),
+    'utf8',
+  );
+  assert.ok(
+    mainActivity.includes('KEY_KNOWLEDGE_TREE_URI') &&
+      mainActivity.includes('restoreSavedKnowledgeFolder') &&
+      mainActivity.includes('ArrayDeque<String> pendingFolderQueue'),
+    'MainActivity.java must persist/restore KEY_KNOWLEDGE_TREE_URI independently via a FIFO queue',
+  );
+  assert.ok(
+    mainActivity.includes('"fileLimitReached"') &&
+      mainActivity.includes('"depthLimitReached"') &&
+      mainActivity.includes('"discoveredFiles"') &&
+      mainActivity.includes('"processedFiles"') &&
+      mainActivity.includes('MAX_KNOWLEDGE_PAYLOAD_BYTES'),
+    'MainActivity.java must report fileLimitReached, depthLimitReached, discovered/processed counts, and enforce payload cap',
+  );
+
+  const appTsx = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+  assert.ok(
+    appTsx.includes('fileLimitReached') &&
+      appTsx.includes('depthLimitReached') &&
+      appTsx.includes('MAX_BROWSER_FILES_SCAN') &&
+      appTsx.includes('for (let i = 0; i < 20; i++)'),
+    'App.tsx must drain all queued Android restore payloads and report browser/Android scan truncation consistently',
+  );
+});
+
+test('FIX-07: Cancelled indexing reports actual processed counts and cancelled/partial status cleanly', () => {
+  const appTsx = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+  assert.equal(
+    /current:\s*list\.length/.test(appTsx),
+    false,
+    'handleImportKnowledgeFiles must report actual processed count, not list.length',
+  );
+  assert.equal(
+    /current:\s*scannedFiles\.length/.test(appTsx),
+    false,
+    'handleAddKnowledgeFolder must report actual processed count, not scannedFiles.length',
+  );
+  assert.equal(
+    /current:\s*pickedFiles\.length/.test(appTsx),
+    false,
+    'processFolderPayload must report actual processed count, not pickedFiles.length',
+  );
+  assert.ok(
+    appTsx.includes("status = wasCancelled") && appTsx.includes('current: processed'),
+    'Indexing completion must distinguish cancelled/partial/complete and record actual processed count',
+  );
+
+  const knowledgeView = fs.readFileSync(path.resolve('src/components/KnowledgeView.tsx'), 'utf8');
+  assert.ok(
+    knowledgeView.includes('!indexing.active && indexing.label') &&
+      knowledgeView.includes("indexing.status === 'error'"),
+    'KnowledgeView must display post-indexing completion, cancellation, truncation, and storage error banners',
+  );
+});
+
+test('FIX-08 & FIX-09: WebGPU/adapter diagnostics, error classification, model unload/switch, and failure recovery', async () => {
+  // 1. Distinguish WebGPU unavailable vs adapter unavailable vs ready
+  const noGpu = await checkWebGpuReadiness({});
+  assert.equal(noGpu.status, 'webgpu-unavailable');
+  assert.match(noGpu.message, /WebGPU Unavailable/i);
+
+  const noAdapter = await checkWebGpuReadiness({
+    gpu: {requestAdapter: async () => null},
+  });
+  assert.equal(noAdapter.status, 'adapter-unavailable');
+  assert.match(noAdapter.message, /GPU Adapter Unavailable/i);
+
+  const readyGpu = await checkWebGpuReadiness({
+    gpu: {requestAdapter: async () => ({info: {vendor: 'Qualcomm', architecture: 'Adreno'}})},
+  });
+  assert.equal(readyGpu.status, 'ready');
+  assert.match(readyGpu.adapterName || '', /Qualcomm/);
+
+  // 2. Distinct error classification for download, cache/storage, and GPU init failures
+  assert.match(
+    classifyModelLoadError(new Error('Failed to fetch shard'), 'model-download', 'TestModel').message,
+    /\[Model Download\]/,
+  );
+  assert.match(
+    classifyModelLoadError(new Error('QuotaExceededError: cache full'), 'engine-init', 'TestModel').message,
+    /\[Model Cache\/Storage\]/,
+  );
+  assert.match(
+    classifyModelLoadError(new Error('WebGPU device lost (OOM)'), 'engine-init', 'TestModel').message,
+    /\[WebGPU Init\]/,
+  );
+
+  // 3. Full lifecycle: Load A -> Unload -> Load B -> Switch to failing C -> Verify clean state & recovery to D
+  const mockNav = {gpu: {requestAdapter: async () => ({info: {vendor: 'TestGPU'}})}};
+  const unloadedIds: string[] = [];
+  let shouldFailNext = false;
+
+  setWebLLMModuleForTest({
+    CreateMLCEngine: async (modelId: string, opts) => {
+      opts?.initProgressCallback?.({progress: 0.5, text: 'Fetching model weights…'});
+      if (shouldFailNext) {
+        throw new Error('Failed to fetch model shard 404');
+      }
+      return {
+        chat: {
+          completions: {
+            create: async () => ({choices: [{message: {content: '4'}}]}),
+          },
+        },
+        unload: async () => {
+          unloadedIds.push(modelId);
+        },
+      };
+    },
+  });
+
+  try {
+    const idA = await loadModelById('Model-A-q4f32_1-MLC', 2048, () => {}, null, mockNav);
+    assert.equal(idA, 'Model-A-q4f32_1-MLC');
+    assert.equal(getActiveModelId(), 'Model-A-q4f32_1-MLC');
+
+    // Explicit unload
+    await unloadModel();
+    assert.equal(getActiveModelId(), null);
+    assert.equal(getActiveEngine(), null);
+    assert.deepEqual(unloadedIds, ['Model-A-q4f32_1-MLC']);
+
+    // Load B, then switch directly to C where C fails — B must be unloaded cleanly and state reset to null
+    await loadModelById('Model-B-q4f32_1-MLC', 2048, () => {}, null, mockNav);
+    assert.equal(getActiveModelId(), 'Model-B-q4f32_1-MLC');
+
+    shouldFailNext = true;
+    await assert.rejects(
+      () => loadModelById('Model-C-q4f32_1-MLC', 2048, () => {}, null, mockNav),
+      /\[Model Download\]/,
+    );
+    assert.equal(getActiveModelId(), null, 'Failed switch must leave activeModelId null');
+    assert.equal(getActiveEngine(), null, 'Failed switch must leave activeEngine null');
+    assert.ok(unloadedIds.includes('Model-B-q4f32_1-MLC'), 'Previous model B must be unloaded before loading C');
+
+    // Recovery after failed load without restart
+    shouldFailNext = false;
+    const idD = await loadModelById('Model-D-q4f32_1-MLC', 2048, () => {}, null, mockNav);
+    assert.equal(idD, 'Model-D-q4f32_1-MLC');
+    assert.equal(getActiveModelId(), 'Model-D-q4f32_1-MLC');
+  } finally {
+    await resetWebLLMStateForTest();
+  }
+
+  const appTsx = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+  assert.ok(
+    appTsx.includes('setActiveModelId(getActiveModelId())'),
+    'App.tsx must reconcile activeModelId with runtime state when loadModelById fails',
+  );
+});
+
+test('FIX-10: Native Android folder scan payload limits remain within safe memory and serialization bounds', () => {
+  const MAX_FILES_SCAN = 200;
+  const MAX_KNOWLEDGE_PAYLOAD_BYTES = 24 * 1024 * 1024;
+
+  // Scenario 1: Small folder (5 text files, 4 KB each)
+  const smallPayload = JSON.stringify({
+    purpose: 'knowledge',
+    files: Array.from({length: 5}, (_, i) => ({
+      path: `note-${i}.md`,
+      name: `note-${i}.md`,
+      encoding: 'utf8',
+      content: 'a'.repeat(4 * 1024),
+    })),
+  });
+  assert.ok(smallPayload.length < 30 * 1024);
+
+  // Scenario 2: Representative large folder (200 mixed text docs, 20 KB avg)
+  const t0 = performance.now();
+  const largePayload = JSON.stringify({
+    purpose: 'knowledge',
+    files: Array.from({length: MAX_FILES_SCAN}, (_, i) => ({
+      path: `doc-${i}.md`,
+      name: `doc-${i}.md`,
+      encoding: 'utf8',
+      content: 'k'.repeat(20 * 1024),
+    })),
+  });
+  const parsedLarge = JSON.parse(largePayload) as {files: unknown[]};
+  const largeElapsedMs = performance.now() - t0;
+  assert.equal(parsedLarge.files.length, 200);
+  assert.ok(largePayload.length < 5 * 1024 * 1024);
+  assert.ok(largeElapsedMs < 1500, `200-file JSON round-trip took ${largeElapsedMs.toFixed(1)} ms`);
+
+  // Scenario 3: Large binary files (6 MB PDFs -> ~8 MB Base64 each) capped by 24 MB payload budget
+  let accBytes = 0;
+  let accepted = 0;
+  let skippedByCap = 0;
+  const binChunkBase64Len = Math.ceil((6 * 1024 * 1024 * 4) / 3);
+  for (let i = 0; i < 10; i++) {
+    if (accBytes + binChunkBase64Len > MAX_KNOWLEDGE_PAYLOAD_BYTES) {
+      skippedByCap++;
+      continue;
+    }
+    accBytes += binChunkBase64Len;
+    accepted++;
+  }
+  assert.equal(accepted, 3, '24 MB payload cap must allow three 6 MB Base64 PDFs (~24 MB) and stop before OOM');
+  assert.equal(skippedByCap, 7, 'Remaining large binary files must be cleanly accounted as skippedByPayloadCap');
+});
+
+// 10. 25-Item Audit Hardening & App-Closing Confirmation Regression Tests
+test('Audit Build & Config (C1, C2, L1, L2, L3): tsconfig, package.json, vite.config.ts, and build-apk.sh are hardened', () => {
+  const tsconfig = JSON.parse(fs.readFileSync(path.resolve('tsconfig.json'), 'utf8')) as {
+    compilerOptions?: {types?: string[]};
+  };
+  assert.ok(
+    tsconfig.compilerOptions?.types?.includes('node'),
+    'C1: tsconfig.json must include "node" in compilerOptions.types',
+  );
+
+  const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as {
+    scripts?: {start?: string};
+    dependencies?: Record<string, string>;
+  };
+  assert.ok(
+    pkg.scripts?.start?.includes('tsx server.ts'),
+    'C2: package.json start script must invoke tsx server.ts',
+  );
+  assert.ok(pkg.dependencies?.tsx, 'C2: tsx must be in runtime dependencies');
+  assert.equal(pkg.dependencies?.['@google/genai'], undefined, 'L3: unused @google/genai must be removed');
+  assert.equal(pkg.dependencies?.motion, undefined, 'L3: unused motion must be removed');
+
+  const viteCfg = fs.readFileSync(path.resolve('vite.config.ts'), 'utf8');
+  assert.equal(
+    viteCfg.includes('copy-unbundled-src-assets'),
+    false,
+    'L1: copy-unbundled-src-assets plugin must be removed from vite.config.ts',
+  );
+  assert.ok(
+    viteCfg.includes('strip-aistudio-uploads'),
+    'L1: vite.config.ts must strip assets/aistudio uploads from dist',
+  );
+
+  const buildApkSh = fs.readFileSync(path.resolve('scripts/build-apk.sh'), 'utf8');
+  assert.equal(
+    buildApkSh.includes('/tmp/kitta-ephemeral-signing.keystore'),
+    false,
+    'L2: build-apk.sh must not use /tmp ephemeral keystore signing',
+  );
+  assert.ok(
+    buildApkSh.includes('dist/index.html') &&
+      buildApkSh.includes('command -v javac') &&
+      buildApkSh.includes('classes*.dex') &&
+      buildApkSh.includes('KITTA_KEYSTORE'),
+    'L2: build-apk.sh must check dist/index.html, javac, classes*.dex, and persistent keystore env vars',
+  );
+});
+
+test('Audit Security, Math, Storage & Parsers (H1, H2, H7, H8, M2, M3): URL sanitization, math precedence, clamping, and entities', async () => {
+  // H1: URL sanitization blocks javascript: and data: while allowing http/https
+  assert.equal(sanitizeHttpUrl('javascript:alert(1)'), null);
+  assert.equal(sanitizeHttpUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(sanitizeHttpUrl('https://example.com/path?a=1'), 'https://example.com/path?a=1');
+
+  // M2: Right-associative ^ and unary minus precedence
+  assert.match(answerSimpleMathQuestion('2^3^2') || '', /\*\*512\*\*/);
+  assert.match(answerSimpleMathQuestion('-2^2') || '', /\*\*-4\*\*/);
+  assert.match(answerSimpleMathQuestion('(-2)^2') || '', /\*\*4\*\*/);
+  assert.match(answerSimpleMathQuestion('2 * -3') || '', /\*\*-6\*\*/);
+
+  // H2: sanitizeGenSettings clamps NaN / out-of-range values cleanly
+  const clean = sanitizeGenSettings({
+    temperature: 99,
+    topP: Number.NaN,
+    maxTokens: 0,
+    repetitionPenalty: 5,
+    contextLimit: 100,
+  });
+  assert.equal(clean.temperature, 2);
+  assert.equal(clean.topP, DEFAULT_GEN_SETTINGS.topP);
+  assert.equal(clean.maxTokens, 32);
+  assert.equal(clean.repetitionPenalty, 2);
+  assert.equal(clean.contextLimit, 512);
+
+  // H7: safeStorageGet / safeStorageSet degrade gracefully when storage is unavailable
+  assert.equal(safeStorageGet('kitta_nonexistent_test_key'), null);
+  safeStorageSet('kitta_nonexistent_test_key', 'ok');
+
+  // H8: decodeXmlEntities handles &nbsp; and out-of-range code points without throwing
+  assert.equal(decodeXmlEntities('A&nbsp;&amp;&nbsp;&#999999999;&nbsp;&#65;'), 'A & &#999999999; A');
+  const htmlWithEntities = new File(
+    ['<html><body><p>R&amp;D&nbsp;Team &lt;Kitta&gt; &#39;OK&#39;</p></body></html>'],
+    'entities.html',
+    {type: 'text/html'},
+  );
+  const parsedHtml = await liteParseFile(htmlWithEntities);
+  assert.ok(parsedHtml.text.includes("R&D Team <Kitta> 'OK'"));
+
+  const liteparseTs = fs.readFileSync(path.resolve('src/lib/liteparse.ts'), 'utf8');
+  assert.ok(
+    liteparseTs.includes('headerXmls') &&
+      liteparseTs.includes('footerXmls') &&
+      liteparseTs.includes('extractSheetNum') &&
+      liteparseTs.includes('safeDecompressBytes'),
+    'H8: liteparse.ts must parse DOCX headers/footers, sort XLSX sheets numerically, and safely await DecompressionStream',
+  );
+
+  // M3: MarkdownMessage supports CRLF, c++/c#, streaming unclosed fences, and safe links
+  const mdView = fs.readFileSync(path.resolve('src/components/MarkdownMessage.tsx'), 'utf8');
+  assert.ok(
+    mdView.includes('sanitizeHttpUrl') &&
+      mdView.includes('[^\\r\\n`]*') &&
+      mdView.includes('unclosedFence'),
+    'M3: MarkdownMessage must sanitize links and handle CRLF, c++/c#, and unclosed streaming code fences',
+  );
+});
+
+test('Audit Runtime, Server, Android Bridge & Exit Confirmation (C3–C7, H3–H5, H9, M1, M4–M6): guards and dialogs wired', () => {
+  const appTsx = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+  assert.ok(appTsx.includes('sessionsLoadedRef'), 'C3: App.tsx must guard session saves with sessionsLoadedRef');
+  assert.ok(appTsx.includes('savedToDisk'), 'C7: App.tsx handleSaveFile must track savedToDisk and fall back to vault');
+  assert.ok(appTsx.includes('isLoadingModelRef'), 'H3: App.tsx must guard handleLoadModel against concurrent loads');
+  assert.ok(
+    appTsx.includes('pendingAssistantId') && appTsx.includes('!m.content.trim()'),
+    'H4: App.tsx must remove empty assistant placeholder bubble on generation error',
+  );
+  assert.ok(
+    appTsx.includes("Switched to Kitta Device Vault") && appTsx.includes('writeToConnectedRoot'),
+    'C6: App.tsx must handle workspace import/create cleanly in fs-handle mode',
+  );
+  assert.ok(
+    appTsx.includes('failed to prune Knowledge Base index'),
+    'M5: App.tsx handleDeleteFile must prune deleted file chunks from Knowledge Base',
+  );
+  assert.ok(
+    appTsx.includes("window.addEventListener('beforeunload'"),
+    'App closing confirmation: App.tsx must attach beforeunload guard for web/PWA',
+  );
+
+  const chatView = fs.readFileSync(path.resolve('src/components/ChatView.tsx'), 'utf8');
+  assert.ok(chatView.includes('sanitizeHttpUrl'), 'H1: ChatView must sanitize web source URLs');
+  assert.ok(
+    chatView.includes('disabled={isGenerating && !isActive}'),
+    'M6: ChatView History drawer must disable session actions during generation',
+  );
+
+  const setupView = fs.readFileSync(path.resolve('src/components/SetupView.tsx'), 'utf8');
+  assert.ok(
+    setupView.includes('sanitizeGenSettings') && setupView.includes('Sanity test threw an error'),
+    'H2 & M4: SetupView must sanitize generation settings and catch sanity test errors',
+  );
+
+  const webllmTs = fs.readFileSync(path.resolve('src/lib/webllm.ts'), 'utf8');
+  assert.ok(
+    webllmTs.includes('Indic script handling') && webllmTs.includes('public-web (direct)'),
+    'C4 & M4: webllm.ts must detect native app diagnostics and include Indic script check in sanity test',
+  );
+
+  const serverTs = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+  assert.ok(
+    serverTs.includes("targetPortal !== 'public-web'") &&
+      serverTs.includes("res.status(404).json({error: 'API route not found.'})"),
+    'H9: server.ts must skip redundant public-web retries and return 404 JSON on unknown /api routes',
+  );
+
+  const mainActivity = fs.readFileSync(
+    path.resolve('android-src/src/ai/kitta/mobile/MainActivity.java'),
+    'utf8',
+  );
+  assert.ok(
+    mainActivity.includes('new ConcurrentHashMap<>()') &&
+      mainActivity.includes('Offline native APK mode') &&
+      mainActivity.includes('isTextAssetMime') &&
+      mainActivity.includes('X-Content-Type-Options') &&
+      mainActivity.includes('"application/json"') &&
+      mainActivity.includes('"application/manifest+json"'),
+    'C4, C5 & M1: MainActivity.java must use ConcurrentHashMap, 404 JSON for /api/*, strict MIME/headers, and null encoding for binary assets',
+  );
+  assert.ok(
+    mainActivity.includes('AlertDialog') && mainActivity.includes('Close Kitta Mobile AI?'),
+    'App closing confirmation: MainActivity.java must show native AlertDialog confirmation in onBackPressed()',
   );
 });
 

@@ -6,9 +6,11 @@ All notable changes to **Kitta Mobile AI** are documented in this file.
 
 ### Added
 - **Full Kitta Rebrand:** Updated app name, package ID (`ai.kitta.mobile`), Android origin (`https://kitta.local/`), APK filename (`kitta-mobile-ai.apk`), storage keys, and documentation to **Kitta Mobile AI**.
-- **Native Android Folder-Only Picker (`ACTION_OPEN_DOCUMENT_TREE`):** Added `KittaAndroid` JavaScript bridge in `MainActivity.java` so **Files → Connect folder** and **Knowledge → Add folder** strictly open Android's system folder selector (`USE THIS FOLDER`) with persistent URI permission and recursive LiteParse/UTF-8 document loading—never falling back to a file picker.
+- **Native Android Folder-Only Picker (`ACTION_OPEN_DOCUMENT_TREE`):** Added `KittaAndroid` JavaScript bridge in `MainActivity.java` so **Files → Connect folder** and **Knowledge → Add folder** strictly open Android's system folder selector (`USE THIS FOLDER`) and read only direct files inside the selected folder (excluding subfolders) with LiteParse/UTF-8 extraction.
+- **Multi-Portal Web Search & Active `Web Search: ON` Mode:** Server `/api/web-search` proxy supports `TAVILY_API_KEY`, `SERPER_API_KEY`, `BRAVE_SEARCH_API_KEY`, and `SEARXNG_URL` via server `.env` plus free built-in DuckDuckGo + Wikipedia search; Android APK adds native `KittaAndroid.webSearchJson` HTTPS search and optional self-hosted server proxy URL in **Setup → Web Search & Portals**.
 
 ### Fixed & Improved
+- Fixed **Web Search: ON** gating so enabling Web Search searches live web sources across queries immediately instead of silently skipping prompts without temporal keywords, and prevented `kitta.local` asset interception on `/api/*`.
 - Removed the redundant mobile top header bar (`"Files"` + `"Install on Android"`) so installed Android/iOS users get a clean, full-height mobile viewport without persistent install prompts.
 - Hid the `"Download Android APK"` button inside **Setup** when already running inside the installed Android APK.
 

@@ -9,7 +9,14 @@ export interface KittaAndroidBridge {
   isNativeApp?: () => boolean;
   pickFolder?: (purpose: string) => void;
   restoreSavedFolder?: () => void;
+  restoreSavedKnowledgeFolder?: () => void;
+  openSubfolder?: (docId: string) => void;
+  disconnectFolder?: () => void;
+  takePendingFolderResult?: () => string | null;
+  readFolderFile?: (relativePath: string) => string;
   saveFile?: (relativePath: string, content: string) => boolean;
+  webSearchJson?: (query: string) => string;
+  saveExportedFile?: (fileName: string, mimeType: string, content: string) => boolean;
 }
 
 export function getKittaAndroidBridge(): KittaAndroidBridge | null {

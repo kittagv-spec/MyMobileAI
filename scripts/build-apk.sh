@@ -12,11 +12,22 @@ if [ ! -f "$PLATFORM_JAR" ] || [ ! -x "$BUILD_TOOLS/aapt2" ]; then
   exit 1
 fi
 
+if [ ! -f "$ROOT_DIR/dist/index.html" ]; then
+  echo "Web bundle not found at $ROOT_DIR/dist/index.html. Run 'npm run build' first." >&2
+  exit 1
+fi
+
+if ! command -v javac >/dev/null 2>&1; then
+  echo "JDK compiler 'javac' not found in PATH. Install OpenJDK 17+." >&2
+  exit 1
+fi
+
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR"/{res/mipmap-hdpi,res/mipmap-xhdpi,res/mipmap-xxhdpi,res/mipmap-xxxhdpi,res/values,gen,classes,dex,assets/www}
 
-# 1. Copy compiled web bundle into assets/www
+# 1. Copy compiled web bundle into assets/www (excluding any AI Studio upload artifacts)
 cp -r "$ROOT_DIR/dist/"* "$WORK_DIR/assets/www/"
+rm -rf "$WORK_DIR/assets/www/assets/aistudio"
 
 # 2. Copy Android resources and launcher icons
 cp "$ROOT_DIR/android-src/res/values/styles.xml" "$WORK_DIR/res/values/styles.xml"
@@ -25,7 +36,7 @@ cp "$ROOT_DIR/public/pwa-192x192.png" "$WORK_DIR/res/mipmap-xhdpi/ic_launcher.pn
 cp "$ROOT_DIR/public/pwa-512x512.png" "$WORK_DIR/res/mipmap-xxhdpi/ic_launcher.png"
 cp "$ROOT_DIR/public/pwa-512x512.png" "$WORK_DIR/res/mipmap-xxxhdpi/ic_launcher.png"
 
-if command -v java >/dev/null 2>&1 && [ -f "$ROOT_DIR/src/assets/images/kitta_mobile_ai_icon.jpg" ]; then
+if command -v javac >/dev/null 2>&1 && [ -f "$ROOT_DIR/src/assets/images/kitta_mobile_ai_icon.jpg" ]; then
   cat > "$WORK_DIR/ResizeIcon.java" <<'EOF'
 import java.awt.*;
 import java.awt.geom.RoundRectangle2D;
@@ -81,20 +92,29 @@ javac -source 11 -target 11 \
   --output "$WORK_DIR/dex" \
   $(find "$WORK_DIR/classes" -name "*.class")
 
-# 5. Package classes.dex into APK
-(cd "$WORK_DIR/dex" && zip -q -u "$WORK_DIR/unsigned.apk" classes.dex)
+# 5. Package classes*.dex into APK
+(cd "$WORK_DIR/dex" && zip -q -u "$WORK_DIR/unsigned.apk" classes*.dex)
 
 # 6. Zipalign on 4-byte boundary
 "$BUILD_TOOLS/zipalign" -f -p 4 "$WORK_DIR/unsigned.apk" "$WORK_DIR/aligned.apk"
 
-# 7. Sign APK with ephemeral build keystore in /tmp (never committed to repo)
-KEYSTORE="/tmp/kitta-ephemeral-signing.keystore"
+# 7. Sign APK using configured persistent keystore (env vars) or a persistent local debug keystore (gitignored via *.keystore)
+KEYSTORE="${KITTA_KEYSTORE_PATH:-${KITTA_KEYSTORE:-$ROOT_DIR/.kitta-debug.keystore}}"
+KEYSTORE_PASS="${KITTA_KEYSTORE_PASS:-kittamobileai}"
+KEY_PASS="${KITTA_KEY_PASS:-$KEYSTORE_PASS}"
+KEY_ALIAS="${KITTA_KEY_ALIAS:-kitta}"
+
 if [ ! -f "$KEYSTORE" ]; then
+  if [ -n "${KITTA_KEYSTORE_PATH:-}${KITTA_KEYSTORE:-}" ]; then
+    echo "Configured keystore not found at $KEYSTORE" >&2
+    exit 1
+  fi
+  echo "Notice: Generating persistent local debug keystore at $KEYSTORE (gitignored). Set KITTA_KEYSTORE_PATH for release signing."
   keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
-    -storepass kittamobileai \
-    -alias kitta \
-    -keypass kittamobileai \
+    -storepass "$KEYSTORE_PASS" \
+    -alias "$KEY_ALIAS" \
+    -keypass "$KEY_PASS" \
     -keyalg RSA \
     -keysize 2048 \
     -validity 10000 \
@@ -104,12 +124,17 @@ fi
 "$BUILD_TOOLS/apksigner" sign \
   --v4-signing-enabled false \
   --ks "$KEYSTORE" \
-  --ks-pass pass:kittamobileai \
-  --key-pass pass:kittamobileai \
-  --ks-key-alias kitta \
+  --ks-pass "pass:$KEYSTORE_PASS" \
+  --key-pass "pass:$KEY_PASS" \
+  --ks-key-alias "$KEY_ALIAS" \
   --out "$ROOT_DIR/kitta-mobile-ai.apk" \
   "$WORK_DIR/aligned.apk"
 
-# 8. Verify APK signature
+# 8. Verify APK signature and forward-slash entry paths
 "$BUILD_TOOLS/apksigner" verify --verbose "$ROOT_DIR/kitta-mobile-ai.apk"
+if unzip -Z1 "$ROOT_DIR/kitta-mobile-ai.apk" | grep -q '\\\\'; then
+  echo "ERROR: APK contains Windows backslash entry paths!" >&2
+  exit 1
+fi
+unzip -Z1 "$ROOT_DIR/kitta-mobile-ai.apk" | grep -qx 'assets/www/index.html'
 ls -lh "$ROOT_DIR/kitta-mobile-ai.apk"

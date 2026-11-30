@@ -43,7 +43,17 @@ export interface GenerationSettings {
   contextLimit: number;
 }
 
+export type WebSearchPortal =
+  | 'auto'
+  | 'tavily'
+  | 'serper'
+  | 'brave'
+  | 'searxng'
+  | 'public-web';
+
 export interface WebSearchSettings {
+  portal: WebSearchPortal;
+  proxyBaseUrl: string;
   topic: 'general' | 'news' | 'finance';
   depth: 'basic' | 'advanced';
 }
@@ -74,6 +84,13 @@ export interface WorkspaceFile {
   size: number;
   updatedAt: string;
   origin: 'vault' | 'fs-handle';
+  readOnly?: boolean;
+  needsRead?: boolean;
+}
+
+export interface WorkspaceSubfolder {
+  name: string;
+  docId: string;
 }
 
 export interface KnowledgeChunk {
@@ -85,12 +102,20 @@ export interface KnowledgeChunk {
   indexedAt: string;
 }
 
+export type IndexingStatus = 'idle' | 'running' | 'complete' | 'partial' | 'cancelled' | 'error';
+
 export interface IndexingProgress {
   active: boolean;
   current: number;
   total: number;
   label: string;
   errors: string[];
+  status?: IndexingStatus;
+  discovered?: number;
+  indexed?: number;
+  failed?: number;
+  skipped?: number;
+  truncated?: boolean;
 }
 
 export interface RuntimeDiagnostics {
@@ -104,4 +129,5 @@ export interface RuntimeDiagnostics {
   storageUsedMB: number | null;
   storageQuotaMB: number | null;
   webSearchProvider: string;
+  availablePortals?: string[];
 }

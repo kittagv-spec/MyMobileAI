@@ -1,8 +1,22 @@
-import type {ChatMessage, GenerationSettings} from '../types';
+import type {ChatMessage, ChatSession, GenerationSettings} from '../types';
 
 export interface ParsedCommand {
   forceMode: 'web' | 'local' | null;
   cleanText: string;
+}
+
+export function sanitizeHttpUrl(rawUrl: string | null | undefined): string | null {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export function parseChatCommand(input: string): ParsedCommand {
@@ -37,6 +51,7 @@ export function needsCurrentWebInfo(query: string): boolean {
     /\bwhat'?s happening\b/,
     /\bjust announced\b/,
     /\b(share|stock|bitcoin|btc|eth|gold) price\b/,
+    /\b(nse|bse|nifty|banknifty|sensex|ticker|quote)\b/,
     /\bprice of\b/,
     /\bnav of\b/,
     /\bquarterly results?\b/,
@@ -53,6 +68,38 @@ export function needsCurrentWebInfo(query: string): boolean {
     /आज के|ताज़ा|समाचार|मौसम|कीमत|भाव/,
   ];
   return patterns.some((rx) => rx.test(s));
+}
+
+export function looksLikeMarketQuery(query: string): boolean {
+  return /\b(share price|stock price|stock|stocks|share|shares|nifty|banknifty|sensex|nse|bse|equity|equities|market cap|ticker|ipo|dividend|etf|mutual fund|nav|forex|bitcoin|btc|eth|crypto|price of|quote|trading at)\b/i.test(
+    query,
+  );
+}
+
+export function extractMarketEntity(query: string): string {
+  return String(query || '')
+    .replace(
+      /\b(what|is|are|the|current|today|todays|today's|live|latest|share|shares|stock|stocks|price|prices|value|rate|quote|trading|at|of|in|on|for|from|check|find|show|get|give|tell|me|please|now|currently|indian|india|company|ltd|limited|nse|bse|also|how|much|about)\b/gi,
+      ' ',
+    )
+    .replace(/[?.,!:;]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function enrichMarketFollowUpQuery(query: string, history: ChatMessage[]): string {
+  if (!looksLikeMarketQuery(query)) return query;
+  if (extractMarketEntity(query)) return query;
+
+  for (let i = history.length - 1; i >= 0; i--) {
+    const m = history[i];
+    if (m.role !== 'user') continue;
+    const prevEntity = extractMarketEntity(m.content);
+    if (prevEntity && prevEntity.length <= 60) {
+      return `${prevEntity} ${query}`.trim();
+    }
+  }
+  return query;
 }
 
 export function answerLocalTimeQuestion(query: string): string | null {
@@ -147,32 +194,42 @@ export function answerSimpleMathQuestion(query: string): string | null {
   }
 
   function parsePower(): number {
-    let base = parseUnary();
-    while (tokens![pos] === '^') {
+    const base = parsePrimary();
+    if (tokens![pos] === '^') {
+      if (++depth > 24) throw new Error('Nesting too deep');
       pos++;
-      const exp = parseUnary();
-      base = Math.pow(base, exp);
+      const exp = parseUnary(); // Right-associative: 2^3^2 = 512, 2^-3 = 0.125
+      depth--;
+      const res = Math.pow(base, exp);
+      if (!Number.isFinite(res)) throw new Error('Overflow');
+      return res;
     }
     return base;
   }
 
   function parseUnary(): number {
     if (tokens![pos] === '+') {
+      if (++depth > 24) throw new Error('Nesting too deep');
       pos++;
-      return parseUnary();
+      const val = parseUnary();
+      depth--;
+      return val;
     }
     if (tokens![pos] === '-') {
+      if (++depth > 24) throw new Error('Nesting too deep');
       pos++;
-      return -parseUnary();
+      const val = -parseUnary(); // Unary minus binds looser than ^: -2^2 = -4
+      depth--;
+      return val;
     }
-    return parsePrimary();
+    return parsePower();
   }
 
   function parseTerm(): number {
-    let val = parsePower();
+    let val = parseUnary();
     while (tokens![pos] === '*' || tokens![pos] === '/') {
       const op = tokens![pos++];
-      const rhs = parsePower();
+      const rhs = parseUnary();
       if (op === '/') {
         if (rhs === 0) throw new Error('Division by zero');
         val /= rhs;
@@ -214,6 +271,42 @@ export function estimateTokens(text: string): number {
 
 export function isGemmaModel(modelId: string | null): boolean {
   return /gemma/i.test(modelId || '');
+}
+
+/**
+ * Detects severely corrupted WebGPU token soup (e.g., FP16 shader NaN/overflow
+ * mixing 3+ unrelated script families like Cyrillic + CJK/Kana + Arabic + Thai
+ * or glued random CamelCase vocab fragments).
+ */
+export function isCorruptedLlmOutput(text: string): boolean {
+  const sample = String(text || '').trim();
+  if (sample.length < 28) return false;
+
+  const scriptFamilies = [
+    /[\u0400-\u04FF]/, // Cyrillic
+    /[\u4E00-\u9FFF]/, // CJK Han
+    /[\u3040-\u30FF]/, // Hiragana/Katakana
+    /[\u0600-\u06FF]/, // Arabic
+    /[\u0E00-\u0E7F]/, // Thai
+    /[\uAC00-\uD7AF]/, // Hangul
+    /[\u0590-\u05FF]/, // Hebrew
+  ];
+  let unrelatedCount = 0;
+  for (const rx of scriptFamilies) {
+    if (rx.test(sample)) unrelatedCount++;
+  }
+  if (unrelatedCount >= 3) return true;
+
+  const hasLatinOrIndic = /[A-Za-z\u0900-\u097F\u0C80-\u0CFF]/.test(sample);
+  if (unrelatedCount >= 2 && hasLatinOrIndic) {
+    const words = sample.split(/\s+/).filter(Boolean);
+    const nonSpaceLen = sample.replace(/\s+/g, '').length;
+    // Glued random vocab fragments mixed with multiple unrelated scripts
+    if (words.length >= 4 && nonSpaceLen / words.length > 9.5) return true;
+    if (unrelatedCount >= 2 && words.length >= 6 && !/[.!?।]\s+[A-Z]/.test(sample)) return true;
+  }
+
+  return false;
 }
 
 export interface LlmMessage {
@@ -302,4 +395,73 @@ export function fitEvidencePrompt(params: {
     text: `${header}${evidence.slice(0, room)}${tail}`,
     trimmed,
   };
+}
+
+export function buildChatExportFilename(session: ChatSession): string {
+  const rawTitle = (session.title || 'chat').trim().toLowerCase();
+  const slug = rawTitle
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  const datePart = (session.updatedAt || session.createdAt || new Date().toISOString()).slice(0, 10);
+  return `kitta-${slug || 'chat'}-${datePart}.md`;
+}
+
+export function formatSessionAsMarkdown(session: ChatSession): string {
+  const title = (session.title || 'Kitta Mobile AI Chat').trim();
+  const lines: string[] = [
+    `# ${title}`,
+    '',
+    `- **Session ID:** \`${session.id}\``,
+    `- **Created:** ${session.createdAt}`,
+    `- **Updated:** ${session.updatedAt}`,
+    `- **Messages:** ${session.messages.length}`,
+    '',
+    '---',
+    '',
+  ];
+
+  for (const msg of session.messages) {
+    const roleLabel =
+      msg.role === 'user' ? 'You' : msg.role === 'assistant' ? 'Kitta AI' : 'System';
+    const metaParts: string[] = [msg.createdAt];
+    if (msg.mode) metaParts.push(msg.mode);
+    if (typeof msg.latencyMs === 'number') metaParts.push(`${msg.latencyMs} ms`);
+
+    lines.push(`## ${roleLabel}`);
+    lines.push(`_${metaParts.join(' · ')}_`);
+    lines.push('');
+    lines.push(msg.content.trim() || '_Empty message_');
+    lines.push('');
+
+    if (msg.knowledgeRefs && msg.knowledgeRefs.length > 0) {
+      lines.push('**Local Knowledge Sources:**');
+      for (const ref of msg.knowledgeRefs) {
+        lines.push(`- **[${ref.label}]** \`${ref.source}\``);
+      }
+      lines.push('');
+    }
+
+    if (msg.sources && msg.sources.length > 0) {
+      lines.push('**Web Sources:**');
+      msg.sources.forEach((src, idx) => {
+        const safeTitle = String(src.title || 'Source')
+          .replace(/[\r\n]+/g, ' ')
+          .replace(/[\[\]]/g, '')
+          .trim();
+        const safeUrl = sanitizeHttpUrl(src.url);
+        lines.push(
+          safeUrl
+            ? `- **[W${idx + 1}]** [${safeTitle}](${safeUrl})`
+            : `- **[W${idx + 1}]** ${safeTitle}`,
+        );
+      });
+      lines.push('');
+    }
+
+    lines.push('---');
+    lines.push('');
+  }
+
+  return lines.join('\n').trimEnd() + '\n';
 }

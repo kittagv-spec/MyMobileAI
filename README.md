@@ -13,7 +13,7 @@
   - **LiteParse On-Device Engine** extracts structured text from **PDF, DOCX, XLSX, HTML, Markdown, CSV, JSON, and source code** with full Unicode NFC normalization so Kannada (`ಒತ್ತಕ್ಷರ`) and Devanagari (`संयुक्ताक्षर`) stay intact.
   - Unicode-aware **BM25 local retrieval** supports English, Kannada, and Devanagari queries across your private Knowledge Base.
   - Instant 0ms local tools evaluate English, Kannada (`೦–೯`), and Devanagari (`०–९`) arithmetic and localized date/time queries offline.
-- **Fast Web Synthesis (Zero Secrets Required):** Server-side `/api/web-search` proxy supports optional `TAVILY_API_KEY` when configured on a server, and automatically falls back to public Wikipedia (`kn`, `hi`, `en`) and DuckDuckGo APIs—plus a standalone direct Wikipedia fallback inside the offline Android APK.
+- **Fast Web Synthesis (Zero Secrets Required):** Server-side `/api/web-search` proxy supports optional `TAVILY_API_KEY`, `SERPER_API_KEY`, `BRAVE_SEARCH_API_KEY`, or `SEARXNG_URL` when configured in `.env`, and automatically uses public Wikipedia (`kn`, `hi`, `en`) + DuckDuckGo—plus a native `KittaAndroid.webSearchJson` bridge inside the Android APK.
 - **Cross-Platform Android & iOS Ready:**
   - **Prebuilt Signed Android APK** at the repository root (`kitta-mobile-ai.apk`).
   - **True Android Folder-Only Picker (`ACTION_OPEN_DOCUMENT_TREE`):** **Connect folder** (Files) and **Add folder** (Knowledge) open Android's native directory selector (`USE THIS FOLDER`) with persistent permissions—never falling back to file selection.
@@ -51,7 +51,7 @@ For native Xcode (`.ipa`) archiving or rebuilding the Android APK locally, see [
 
 ### 2. Chatting with Deep Quality, Web Search & Knowledge
 - **Deep Quality (ON by default):** Runs a two-stage draft + verification pass on your loaded model to improve factual consistency, script accuracy, and formatting—even if it takes a few extra seconds. Tap the red **Stop** button at any time to halt generation and keep the partial answer.
-- **Web Search toggle / `/web` command:** Toggle **Web Search** on to let Kitta automatically fetch fresh sources for current-event questions, or prefix any prompt with `/web` to force live search (e.g., `/web ಕರ್ನಾಟಕದ ಇತಿಹಾಸ`). Citations appear as `[W1]`, `[W2]` with expandable source cards.
+- **Web Search: ON / `/web` command:** When **Web Search: ON** is active in Chat, Kitta fetches live web sources for your queries automatically; prefix with `/local` (or toggle **Web Search: OFF**) for strict offline inference, or `/web` to force live search (e.g., `/web ಕರ್ನಾಟಕದ ಇತಿಹಾಸ`). Citations appear as `[W1]`, `[W2]` with expandable source cards. Choose your preferred portal or optional server proxy URL in **Setup → Web Search & Portals**.
 - **Strict Offline `/local` command:** Prefix any prompt with `/local` to force strictly on-device reasoning without web lookups.
 - **Knowledge toggle:** Enable **Knowledge** in the composer bar to ground standard Chat replies in your locally indexed documents (`[K1]`, `[K2]`).
 - **Instant 0ms Local Tools (No Model Needed):** Works immediately even before a GPU model loads:
@@ -62,7 +62,7 @@ For native Xcode (`.ipa`) archiving or rebuilding the Android APK locally, see [
 
 ### 3. Indexing Kannada, Devanagari & English Documents (LiteParse)
 1. Open the **Knowledge** tab.
-2. Tap **Add files** (works on iOS Safari, Android, and Desktop) or **Add folder** (opens Android's native `ACTION_OPEN_DOCUMENT_TREE` folder picker in the APK or `showDirectoryPicker` on Desktop Chrome/Edge to index an entire folder recursively).
+2. Tap **Add files** (works on iOS Safari, Android, and Desktop) or **Add folder** (opens Android's native `ACTION_OPEN_DOCUMENT_TREE` folder picker in the APK or `showDirectoryPicker` on Desktop Chrome/Edge to index only the direct files in the selected folder).
 3. Supported formats: `PDF`, `DOCX`, `XLSX`, `MD`, `TXT`, `HTML`, `CSV`, `JSON`, and source code (up to 12 MB in browser, 8 MB via Android SAF).
 4. Use **Search Local Index** to preview matching chunks and BM25 relevance scores in English, Kannada (`ಕನ್ನಡ`), or Devanagari (`देवनागरी`)—zero bytes ever leave your phone.
 
@@ -80,10 +80,10 @@ For native Xcode (`.ipa`) archiving or rebuilding the Android APK locally, see [
 
 | Section | Capabilities |
 | :--- | :--- |
-| **Chat** | Streaming on-device chat with Stop/Abort, **Deep Quality** two-pass verification, **Web Search** (`[W1]`, `[W2]` citations), **Knowledge** grounding (`[K1]`, `[K2]` citations), Markdown + copyable code blocks, multi-session History drawer with JSON export, and `/web` or `/local` command prefixes. |
+| **Chat** | Streaming on-device chat with Stop/Abort, **Deep Quality** two-pass verification, **Web Search** (`[W1]`, `[W2]` citations), **Knowledge** grounding (`[K1]`, `[K2]` citations), Markdown + copyable code blocks, **Download Chat** formatted Markdown (`.md`) export, multi-session History drawer with JSON export, and `/web` or `/local` command prefixes. |
 | **Models** | Quality-ranked WebLLM mobile models with VRAM specs, live download/compile progress, full searchable WebLLM catalogue toggle, model unloading, and local workspace `models/` package scanner. |
 | **Files** | Cross-platform Device Vault (iOS & Android) + native folder connection (Chromium), file search, live editor with Save/Create/Delete, and **Project AI** grounded in the active file and Knowledge Base. |
-| **Knowledge** | On-device **LiteParse** document extractor (`PDF`, `DOCX`, `XLSX`, `MD`, `TXT`, `HTML`, `CSV`, `JSON`, code) with recursive folder/multi-file import, cancellation, error reporting, and a live Unicode BM25 search tester. |
+| **Knowledge** | On-device **LiteParse** document extractor (`PDF`, `DOCX`, `XLSX`, `MD`, `TXT`, `HTML`, `CSV`, `JSON`, code) with selected-folder (top-level) and multi-file import, cancellation, error reporting, and a live Unicode BM25 search tester. |
 | **Setup** | Light/Dark theme switcher, System Prompt & Persistent Memory (`memory.md`) editors, generation tuning (`temperature`, `topP`, `maxTokens`, `repetitionPenalty`, `contextLimit`), Web Synthesis preferences, Model Quality Sanity Test, cache cleanup, and runtime diagnostics. |
 
 ### Recommended On-Device Models
@@ -117,8 +117,12 @@ Open `http://localhost:3000`.
 ```bash
 APP_URL="http://localhost:3000"
 
-# Optional: leave blank to use built-in free public web synthesis (Wikipedia + DuckDuckGo)
+# Optional server-side web search portal keys (never commit real secrets).
+# Leave blank to use built-in free public web search (DuckDuckGo + Wikipedia).
 TAVILY_API_KEY=""
+SERPER_API_KEY=""
+BRAVE_SEARCH_API_KEY=""
+SEARXNG_URL=""
 ```
 
 ### Build & Lint

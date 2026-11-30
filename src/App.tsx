@@ -36,6 +36,8 @@ import {
   loadSystemPrompt,
   loadVaultFiles,
   loadWebSettings,
+  safeStorageGet,
+  safeStorageSet,
   saveGenSettings,
   saveKnowledgeChunks,
   saveMemoryNotes,
@@ -48,14 +50,18 @@ import {
   answerLocalTimeQuestion,
   answerSimpleMathQuestion,
   buildContextMessages,
+  enrichMarketFollowUpQuery,
+  extractMarketEntity,
   fitEvidencePrompt,
-  needsCurrentWebInfo,
+  isCorruptedLlmOutput,
+  looksLikeMarketQuery,
   parseChatCommand,
 } from './lib/tools';
 import {
   clearWebLLMBrowserCache,
   collectRuntimeDiagnostics,
   getActiveEngine,
+  getActiveModelId,
   getFullModelCatalog,
   interruptModelGeneration,
   loadModelById,
@@ -78,6 +84,7 @@ import type {
   WebSearchSettings,
   WebSource,
   WorkspaceFile,
+  WorkspaceSubfolder,
 } from './types';
 
 const APP_ICON_URL = appIconImg;
@@ -89,16 +96,41 @@ interface NativePickedFile {
   lastModified?: number;
   encoding?: 'base64' | 'utf8';
   content: string;
+  supported?: boolean;
+  lazy?: boolean;
 }
 
 interface NativeFolderPayload {
   purpose?: string;
+  restored?: boolean;
   folderName?: string;
   treeUri?: string;
+  docId?: string;
+  isSubfolder?: boolean;
+  rootDocId?: string;
   files?: NativePickedFile[];
+  subfolders?: WorkspaceSubfolder[];
   skipped?: string[];
+  skippedSubfolders?: number;
+  ignoredNonDocs?: number;
+  discoveredFiles?: number;
+  processedFiles?: number;
+  skippedFiles?: number;
+  skippedByLimit?: number;
+  skippedBySize?: number;
+  skippedByPayloadCap?: number;
+  fileLimitReached?: boolean;
+  depthLimitReached?: boolean;
+  payloadLimitReached?: boolean;
+  maxFilesLimit?: number;
+  disconnected?: boolean;
+  cancelled?: boolean;
   error?: string;
 }
+
+const MAX_BROWSER_FILES_SCAN = 200;
+const MAX_BROWSER_KNOWLEDGE_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_BROWSER_ENTRIES_INSPECT = 5000;
 
 function decodeBase64ToFile(base64: string, name: string): File {
   const binary = atob(base64);
@@ -132,7 +164,7 @@ export default function App() {
   const isOnline = useOnlineStatus();
   const [activeTab, setActiveTab] = useState<TabId>('chat');
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    const saved = localStorage.getItem('kitta_theme');
+    const saved = safeStorageGet('kitta_theme');
     if (saved === 'dark' || saved === 'light') return saved;
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
@@ -140,6 +172,7 @@ export default function App() {
 
   // Chat state
   const [sessions, setSessions] = useState<ChatSession[]>(() => [createEmptySession()]);
+  const sessionsLoadedRef = useRef(false);
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [historyOpen, setHistoryOpen] = useState(false);
   const [webEnabled, setWebEnabled] = useState(true);
@@ -153,6 +186,7 @@ export default function App() {
   const [catalog, setCatalog] = useState<ModelCatalogItem[]>(() => getFullModelCatalog());
   const [activeModelId, setActiveModelId] = useState<string | null>(null);
   const [loadingModelId, setLoadingModelId] = useState<string | null>(null);
+  const isLoadingModelRef = useRef(false);
   const [loadProgress, setLoadProgress] = useState(0);
   const [loadStatusText, setLoadStatusText] = useState('');
   const [localPackages, setLocalPackages] = useState<LocalModelPackage[]>([]);
@@ -162,19 +196,34 @@ export default function App() {
   const [workspaceName, setWorkspaceName] = useState('Kitta Device Vault');
   const [workspaceMode, setWorkspaceMode] = useState<'vault' | 'fs-handle'>('vault');
   const [workspaceNotice, setWorkspaceNotice] = useState('');
+  const [isConnectingFolder, setIsConnectingFolder] = useState(false);
   const [files, setFiles] = useState<WorkspaceFile[]>([]);
+  const [workspaceSubfolders, setWorkspaceSubfolders] = useState<WorkspaceSubfolder[]>([]);
+  const [folderParentStack, setFolderParentStack] = useState<
+    Array<{docId: string; name: string} | FileSystemDirectoryHandle>
+  >([]);
+  const currentFolderDocIdRef = useRef<string | null>(null);
+  const desktopSubfolderHandlesRef = useRef<Map<string, FileSystemDirectoryHandle>>(new Map());
   const [projectAnswer, setProjectAnswer] = useState('');
 
   // Knowledge RAG state
   const [knowledgeChunks, setKnowledgeChunks] = useState<KnowledgeChunk[]>([]);
+  const knowledgeChunksRef = useRef<KnowledgeChunk[]>([]);
   const [indexing, setIndexing] = useState<IndexingProgress>({
     active: false,
     current: 0,
     total: 0,
     label: '',
     errors: [],
+    status: 'idle',
   });
   const indexCancelRef = useRef(false);
+
+  const persistKnowledgeChunks = useCallback(async (nextChunks: KnowledgeChunk[]) => {
+    await saveKnowledgeChunks(nextChunks);
+    knowledgeChunksRef.current = nextChunks;
+    setKnowledgeChunks(nextChunks);
+  }, []);
 
   // Setup state
   const [systemPrompt, setSystemPrompt] = useState(() => loadSystemPrompt());
@@ -187,7 +236,7 @@ export default function App() {
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle('dark', theme === 'dark');
-    localStorage.setItem('kitta_theme', theme);
+    safeStorageSet('kitta_theme', theme);
   }, [theme]);
 
   const refreshDiagnostics = useCallback(async () => {
@@ -215,15 +264,28 @@ export default function App() {
         setSessions([fresh]);
         setActiveSessionId(fresh.id);
       }
+      sessionsLoadedRef.current = true;
 
       setFiles(loadedFiles);
 
       // Automatically seed knowledge index from starter workspace files if index is empty
       if (loadedChunks.length === 0 && loadedFiles.length > 0) {
         const seeded = loadedFiles.flatMap((f) => createChunksForDocument(f.path, f.content));
-        setKnowledgeChunks(seeded);
-        await saveKnowledgeChunks(seeded);
+        try {
+          await persistKnowledgeChunks(seeded);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setIndexing({
+            active: false,
+            current: 0,
+            total: loadedFiles.length,
+            label: `Failed to save starter Knowledge Base: ${msg}`,
+            errors: [msg],
+            status: 'error',
+          });
+        }
       } else {
+        knowledgeChunksRef.current = loadedChunks;
         setKnowledgeChunks(loadedChunks);
       }
 
@@ -238,11 +300,11 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, [refreshDiagnostics]);
+  }, [persistKnowledgeChunks, refreshDiagnostics]);
 
-  // Persist sessions cleanly whenever they update
+  // Persist sessions cleanly whenever they update (only after initial IndexedDB hydration)
   useEffect(() => {
-    if (sessions.length > 0) {
+    if (sessionsLoadedRef.current && sessions.length > 0) {
       void saveSessions(sessions);
     }
   }, [sessions]);
@@ -250,6 +312,26 @@ export default function App() {
   const activeSession = useMemo(() => {
     return sessions.find((s) => s.id === activeSessionId) || sessions[0];
   }, [sessions, activeSessionId]);
+
+  // Confirm before closing the web/PWA tab while active work or chat history is open
+  useEffect(() => {
+    if (isRunningInsideNativeApp()) return;
+    const hasActiveWork =
+      isGenerating ||
+      indexing.active ||
+      Boolean(loadingModelId) ||
+      (activeSession?.messages.length ?? 0) > 0;
+    if (!hasActiveWork) return;
+
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [activeSession?.messages.length, indexing.active, isGenerating, loadingModelId]);
 
   const updateActiveSessionMessages = useCallback(
     (updater: (prev: ChatMessage[]) => ChatMessage[], titleCandidate?: string) => {
@@ -281,27 +363,107 @@ export default function App() {
   }, []);
 
   const performWebSearch = useCallback(
-    async (query: string, signal: AbortSignal): Promise<{answer: string; results: WebSource[]}> => {
-      try {
-        const res = await fetch('/api/web-search', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            query,
-            topic: webSettings.topic,
-            depth: webSettings.depth,
-          }),
-          signal,
-        });
-        if (res.ok) {
-          return (await res.json()) as {answer: string; results: WebSource[]};
+    async (
+      query: string,
+      signal: AbortSignal,
+    ): Promise<{provider: string; answer: string; results: WebSource[]}> => {
+      const isMarket = looksLikeMarketQuery(query);
+      const stripMarketWiki = (list: WebSource[]) =>
+        isMarket ? list.filter((s) => !/wikipedia\.org/i.test(s.url || '')) : list;
+
+      const customBase = (webSettings.proxyBaseUrl || '').trim().replace(/\/+$/, '');
+      const validCustom = /^https?:\/\//i.test(customBase) ? customBase : '';
+      const proxyEndpoint = validCustom
+        ? `${validCustom}/api/web-search`
+        : isRunningInsideNativeApp()
+          ? null
+          : '/api/web-search';
+
+      if (proxyEndpoint) {
+        try {
+          const res = await fetch(proxyEndpoint, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              query,
+              portal: webSettings.portal || 'auto',
+              topic: isMarket ? 'finance' : webSettings.topic,
+              depth: webSettings.depth,
+            }),
+            signal,
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (res.ok && ct.includes('application/json')) {
+            const payload = (await res.json()) as {
+              provider?: string;
+              answer?: string;
+              results?: WebSource[];
+            };
+            const cleanResults = stripMarketWiki(payload.results || []);
+            if (cleanResults.length > 0 || (payload.answer && !isMarket)) {
+              return {
+                provider: payload.provider || 'proxy',
+                answer: payload.answer || '',
+                results: cleanResults,
+              };
+            }
+          }
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') throw err;
+          // Fall through to native Android bridge or direct fallback
         }
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') throw err;
-        // Fall through to standalone direct public web synthesis (for standalone Android/iOS APK)
       }
 
-      // Direct CORS-enabled multilingual Wikipedia fallback (works inside standalone APK with zero backend)
+      // Native Android APK bridge (runs Yahoo Finance + Google News RSS + DDG/Wikipedia in Java)
+      const bridge = getKittaAndroidBridge();
+      if (bridge?.webSearchJson) {
+        try {
+          const raw = bridge.webSearchJson(query);
+          const parsed = JSON.parse(raw) as {
+            provider?: string;
+            answer?: string;
+            results?: WebSource[];
+          };
+          const cleanResults = stripMarketWiki(parsed.results || []);
+          if (cleanResults.length > 0 || parsed.answer) {
+            return {
+              provider: parsed.provider || 'android-public-web',
+              answer: parsed.answer || '',
+              results: cleanResults,
+            };
+          }
+        } catch {
+          // Fall through to direct browser fallback
+        }
+      }
+
+      // Never fall back to Wikipedia for stocks, share prices, or NSE/BSE queries
+      if (isMarket) {
+        const entity = extractMarketEntity(query) || 'NSE India';
+        return {
+          provider: 'finance-links',
+          answer: `Live market quote for "${entity}" was unreachable from this browser session. Check live NSE/BSE prices directly using the market links below.`,
+          results: [
+            {
+              title: `${entity} — NSE India Live Quote`,
+              url: `https://www.nseindia.com/search?q=${encodeURIComponent(entity)}`,
+              content: `Direct National Stock Exchange (NSE India) market lookup for ${entity}.`,
+            },
+            {
+              title: `${entity} — Google Finance`,
+              url: `https://www.google.com/finance/?q=${encodeURIComponent(entity + ' NSE')}`,
+              content: `Live stock chart and quote on Google Finance for ${entity}.`,
+            },
+            {
+              title: `${entity} — Yahoo Finance`,
+              url: `https://finance.yahoo.com/lookup?s=${encodeURIComponent(entity)}`,
+              content: `Market quote and historical data on Yahoo Finance for ${entity}.`,
+            },
+          ],
+        };
+      }
+
+      // Direct CORS-enabled multilingual Wikipedia fallback for general knowledge queries
       const hasKannada = /[\u0C80-\u0CFF]/.test(query);
       const hasDevanagari = /[\u0900-\u097F]/.test(query);
       const lang = hasKannada ? 'kn' : hasDevanagari ? 'hi' : 'en';
@@ -331,11 +493,12 @@ export default function App() {
       }));
 
       return {
+        provider: 'public-web',
         answer: hits[0] ? `${hits[0].title}: ${strip(hits[0].snippet)}` : '',
         results,
       };
     },
-    [webSettings.depth, webSettings.topic],
+    [webSettings.depth, webSettings.portal, webSettings.proxyBaseUrl, webSettings.topic],
   );
 
   // Main Quality-First Agentic Chat Pipeline
@@ -401,13 +564,14 @@ export default function App() {
           ? true
           : forceMode === 'local'
             ? false
-            : webEnabled && needsCurrentWebInfo(cleanText);
+            : webEnabled && isOnline;
 
       let webSources: WebSource[] = [];
       let webContext = '';
       let webDirectAnswer = '';
       let knowledgeRefs: Array<{label: string; source: string}> = [];
       let knowledgeContext = '';
+      let pendingAssistantId: string | null = null;
 
       try {
         // Stage 1: Gather local Knowledge Base evidence when enabled
@@ -421,20 +585,28 @@ export default function App() {
           }
         }
 
-        // Stage 2: Gather live Web evidence when requested/detected
+        // Stage 2: Gather live Web evidence whenever Web Search is enabled (or /web forced)
         if (shouldUseWeb) {
-          setGenerationStage('Fetching verified web sources…');
-          const data = await performWebSearch(cleanText, controller.signal);
-          if (controller.signal.aborted) return;
-          webSources = data.results || [];
-          webDirectAnswer = data.answer || '';
-          const snippets = webSources
-            .slice(0, 3)
-            .map((s, idx) => `[W${idx + 1}] ${s.title}\nURL: ${s.url}\n${s.content.slice(0, 580)}`)
-            .join('\n\n');
-          webContext = [webDirectAnswer ? `Summary: ${webDirectAnswer}` : '', snippets]
-            .filter(Boolean)
-            .join('\n\n');
+          setGenerationStage('Searching live web sources…');
+          try {
+            const webQuery = enrichMarketFollowUpQuery(cleanText, prevHistory);
+            const data = await performWebSearch(webQuery, controller.signal);
+            if (controller.signal.aborted) return;
+            webSources = data.results || [];
+            webDirectAnswer = data.answer || '';
+            const snippets = webSources
+              .slice(0, 3)
+              .map((s, idx) => `[W${idx + 1}] ${s.title}\nURL: ${s.url}\n${s.content.slice(0, 580)}`)
+              .join('\n\n');
+            webContext = [webDirectAnswer ? `Summary: ${webDirectAnswer}` : '', snippets]
+              .filter(Boolean)
+              .join('\n\n');
+          } catch (webErr) {
+            if (webErr instanceof Error && webErr.name === 'AbortError') throw webErr;
+            if (!getActiveEngine() && forceMode === 'web') {
+              throw webErr;
+            }
+          }
         }
 
         const engine = getActiveEngine();
@@ -492,6 +664,7 @@ export default function App() {
         }
 
         // Insert streaming assistant bubble
+        pendingAssistantId = assistantId;
         updateActiveSessionMessages((prev) => [
           ...prev,
           {
@@ -542,16 +715,67 @@ export default function App() {
             : 'Generating response on-device…',
         );
 
+        let corruptedDetected = false;
         const draft = await streamLocalCompletion({
           messages,
           genSettings,
           signal: controller.signal,
           onDelta: (partial) => {
-            updateActiveSessionMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? {...m, content: partial} : m)),
-            );
+            if (!corruptedDetected && isCorruptedLlmOutput(partial)) {
+              corruptedDetected = true;
+              controller.abort();
+              interruptModelGeneration();
+              return;
+            }
+            if (!corruptedDetected) {
+              updateActiveSessionMessages((prev) =>
+                prev.map((m) => (m.id === assistantId ? {...m, content: partial} : m)),
+              );
+            }
           },
         });
+
+        if (corruptedDetected || isCorruptedLlmOutput(draft)) {
+          await unloadModel();
+          setActiveModelId(null);
+
+          const blocks: string[] = [];
+          if (webDirectAnswer) {
+            blocks.push(webDirectAnswer);
+          }
+          if (webSources.length > 0) {
+            blocks.push(
+              '### Web Sources Retrieved\n' +
+                webSources
+                  .map(
+                    (s, i) =>
+                      `- **[W${i + 1}] ${s.title}** — ${s.content.slice(0, 240)}${s.content.length > 240 ? '…' : ''}`,
+                  )
+                  .join('\n'),
+            );
+          }
+          if (knowledgeRefs.length > 0) {
+            blocks.push('### Matching Local Knowledge\n' + knowledgeContext.slice(0, 1400));
+          }
+          blocks.push(
+            '_The loaded WebGPU model produced unstable tokens on this GPU and was automatically unloaded. Switch to an **FP32 Safe (`*-q4f32_1-MLC`)** model in **Models** for clean on-device synthesis._',
+          );
+
+          const elapsed = Math.round(performance.now() - startTime);
+          updateActiveSessionMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? {
+                    ...m,
+                    content: blocks.join('\n\n'),
+                    mode: webSources.length > 0 ? 'web-synthesis' : 'instant-tool',
+                    latencyMs: elapsed,
+                  }
+                : m,
+            ),
+          );
+          return;
+        }
 
         // Stage 2: Deep Quality self-verification & refinement pass (when enabled and not aborted)
         let finalOutput = draft;
@@ -571,6 +795,7 @@ export default function App() {
             modelId: activeModelId,
           });
 
+          let stage2Corrupted = false;
           const refined = await streamLocalCompletion({
             messages: refineMessages,
             genSettings: {
@@ -579,14 +804,20 @@ export default function App() {
             },
             signal: controller.signal,
             onDelta: (partial) => {
-              if (partial.trim().length > 10) {
+              if (!stage2Corrupted && isCorruptedLlmOutput(partial)) {
+                stage2Corrupted = true;
+                controller.abort();
+                interruptModelGeneration();
+                return;
+              }
+              if (!stage2Corrupted && partial.trim().length > 10) {
                 updateActiveSessionMessages((prev) =>
                   prev.map((m) => (m.id === assistantId ? {...m, content: partial} : m)),
                 );
               }
             },
           });
-          if (refined.trim().length > 20) {
+          if (!stage2Corrupted && !isCorruptedLlmOutput(refined) && refined.trim().length > 20) {
             finalOutput = refined;
           }
         }
@@ -613,7 +844,7 @@ export default function App() {
           ? 'Generation cancelled.'
           : `Error: ${err instanceof Error ? err.message : String(err)}`;
         updateActiveSessionMessages((prev) => [
-          ...prev,
+          ...prev.filter((m) => !(m.id === pendingAssistantId && !m.content.trim())),
           {
             id: `sys-${Date.now()}`,
             role: 'system',
@@ -644,14 +875,16 @@ export default function App() {
     ],
   );
 
-  // Model loading handler
+  // Model loading handler (guarded against concurrent overlapping loads)
   const handleLoadModel = useCallback(
     async (modelId: string) => {
+      if (isLoadingModelRef.current) return;
+      isLoadingModelRef.current = true;
       setLoadingModelId(modelId);
       setLoadProgress(0.02);
       setLoadStatusText('Preparing WebGPU engine…');
       try {
-        await loadModelById(
+        const resolvedId = await loadModelById(
           modelId,
           genSettings.contextLimit,
           (progress, text) => {
@@ -660,14 +893,17 @@ export default function App() {
           },
           workspaceRoot,
         );
-        setActiveModelId(modelId);
+        setActiveModelId(resolvedId);
         setCatalog(getFullModelCatalog());
         await refreshDiagnostics();
       } catch (err) {
+        // Reconcile React model state with actual runtime state (previous model may have been unloaded)
+        setActiveModelId(getActiveModelId());
         setLoadStatusText(
           `Load failed: ${err instanceof Error ? err.message : String(err)}`,
         );
       } finally {
+        isLoadingModelRef.current = false;
         setLoadingModelId(null);
       }
     },
@@ -677,6 +913,7 @@ export default function App() {
   const handleUnloadModel = useCallback(async () => {
     await unloadModel();
     setActiveModelId(null);
+    setLoadStatusText('');
   }, []);
 
   const handleRefreshLocalModels = useCallback(async () => {
@@ -684,16 +921,52 @@ export default function App() {
     setLocalPackages(pkgs);
   }, [workspaceRoot]);
 
-  // Receive Android SAF folder selection results (ACTION_OPEN_DOCUMENT_TREE)
+  // Receive Android SAF folder selection results (ACTION_OPEN_DOCUMENT_TREE) via reliable queue-and-pull bridge
   useEffect(() => {
     const win = window as unknown as {
       __kittaOnFolderPicked?: (jsonPayload: string) => void;
+      __kittaOnFolderReady?: () => void;
     };
 
-    win.__kittaOnFolderPicked = (jsonPayload: string) => {
+    const extractNativeFileText = async (
+      name: string,
+      encoding: 'base64' | 'utf8' | undefined,
+      rawContent: string,
+    ): Promise<string> => {
+      const lower = name.toLowerCase();
+      if (encoding === 'base64') {
+        return extractTextFromFile(decodeBase64ToFile(rawContent, name));
+      }
+      if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+        return extractTextFromFile(new File([rawContent], name, {type: 'text/html'}));
+      }
+      return normalizeUnicodeText(rawContent);
+    };
+
+    const processFolderPayload = (jsonPayload: string) => {
       void (async () => {
         try {
           const payload = JSON.parse(jsonPayload) as NativeFolderPayload;
+          if (payload.disconnected) {
+            setWorkspaceRoot(null);
+            currentFolderDocIdRef.current = null;
+            desktopSubfolderHandlesRef.current.clear();
+            setFolderParentStack([]);
+            setWorkspaceSubfolders([]);
+            setWorkspaceMode('vault');
+            setWorkspaceName('Kitta Device Vault');
+            setWorkspaceNotice('');
+            setFiles(await loadVaultFiles());
+            return;
+          }
+
+          if (payload.cancelled) {
+            if (payload.purpose !== 'knowledge') {
+              setIsConnectingFolder(false);
+            }
+            return;
+          }
+
           if (payload.error) {
             if (payload.purpose === 'knowledge') {
               setIndexing({
@@ -702,8 +975,10 @@ export default function App() {
                 total: 0,
                 label: 'Folder selection failed',
                 errors: [payload.error],
+                status: 'error',
               });
             } else {
+              setIsConnectingFolder(false);
               setWorkspaceNotice(payload.error);
             }
             return;
@@ -711,119 +986,444 @@ export default function App() {
 
           const pickedFiles = payload.files || [];
           const folderTitle = payload.folderName || 'Connected Folder';
+          const skippedReasons = payload.skipped || [];
+          const ignoredNonDocs = payload.ignoredNonDocs || 0;
+          const discoveredFiles = payload.discoveredFiles ?? pickedFiles.length;
+          const fileLimitReached = Boolean(payload.fileLimitReached);
+          const depthLimitReached = Boolean(payload.depthLimitReached);
+          const payloadLimitReached = Boolean(payload.payloadLimitReached);
+          const maxFilesLimit = payload.maxFilesLimit || MAX_BROWSER_FILES_SCAN;
+          const skippedByLimit = payload.skippedByLimit || 0;
+          const skippedSubfolders = payload.skippedSubfolders || 0;
+          const skippedCount =
+            (payload.skippedByLimit || 0) +
+            (payload.skippedBySize || 0) +
+            (payload.skippedByPayloadCap || 0) +
+            ignoredNonDocs;
 
           if (payload.purpose === 'knowledge') {
             indexCancelRef.current = false;
-            const errors = [...(payload.skipped || [])];
+            const errors = [...skippedReasons];
             const newChunksBySource = new Map<string, KnowledgeChunk[]>();
+            let processed = 0;
+            let indexedCount = 0;
+            let failedCount = 0;
+
             setIndexing({
               active: true,
               current: 0,
               total: pickedFiles.length,
-              label: `Indexing folder "${folderTitle}"…`,
+              label: payload.restored
+                ? `Restoring Knowledge folder "${folderTitle}"…`
+                : `Indexing folder "${folderTitle}"…`,
               errors: [],
+              status: 'running',
+              discovered: discoveredFiles,
             });
 
             for (let i = 0; i < pickedFiles.length; i++) {
               if (indexCancelRef.current) break;
               const item = pickedFiles[i];
+              processed++;
               setIndexing({
                 active: true,
-                current: i + 1,
+                current: processed,
                 total: pickedFiles.length,
                 label: `Indexing ${item.path}`,
                 errors: [...errors],
+                status: 'running',
+                discovered: discoveredFiles,
+                indexed: indexedCount,
+                failed: failedCount,
+                skipped: skippedCount,
               });
               try {
-                const lower = item.name.toLowerCase();
-                let text = '';
-                if (item.encoding === 'base64') {
-                  text = await extractTextFromFile(decodeBase64ToFile(item.content, item.name));
-                } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
-                  text = await extractTextFromFile(new File([item.content], item.name, {type: 'text/html'}));
-                } else {
-                  text = normalizeUnicodeText(item.content);
-                }
+                const text = await extractNativeFileText(item.name, item.encoding, item.content);
                 if (!text.trim()) {
+                  failedCount++;
                   errors.push(`${item.path}: Empty or unreadable text`);
                   continue;
                 }
                 newChunksBySource.set(item.path, createChunksForDocument(item.path, text));
+                indexedCount++;
               } catch (err) {
+                failedCount++;
                 errors.push(`${item.path}: ${err instanceof Error ? err.message : String(err)}`);
               }
             }
 
-            setKnowledgeChunks((prev) => {
-              const remaining = prev.filter((c) => !newChunksBySource.has(c.source));
-              const added = [...newChunksBySource.values()].flat();
-              const merged = [...remaining, ...added];
-              void saveKnowledgeChunks(merged);
-              return merged;
-            });
+            const prevChunks = knowledgeChunksRef.current;
+            const remaining = prevChunks.filter((c) => !newChunksBySource.has(c.source));
+            const added = [...newChunksBySource.values()].flat();
+            const merged = [...remaining, ...added];
+
+            try {
+              await persistKnowledgeChunks(merged);
+            } catch (storageErr) {
+              const errMsg = `Storage write failed: ${
+                storageErr instanceof Error ? storageErr.message : String(storageErr)
+              }`;
+              setIndexing({
+                active: false,
+                current: processed,
+                total: pickedFiles.length,
+                label: `Failed to save Knowledge Base for "${folderTitle}"`,
+                errors: [errMsg, ...errors],
+                status: 'error',
+                discovered: discoveredFiles,
+                indexed: indexedCount,
+                failed: failedCount,
+                skipped: skippedCount,
+                truncated: fileLimitReached || depthLimitReached || payloadLimitReached,
+              });
+              return;
+            }
+
+            const wasCancelled = indexCancelRef.current;
+            const truncated = fileLimitReached || depthLimitReached || payloadLimitReached;
+            const notes: string[] = [];
+            if (fileLimitReached) {
+              notes.push(`truncated at ${maxFilesLimit}-file limit (${skippedByLimit} skipped)`);
+            }
+            if (depthLimitReached && skippedSubfolders > 0) {
+              notes.push(`${skippedSubfolders} subfolder${skippedSubfolders === 1 ? '' : 's'} not descended`);
+            }
+            if (payloadLimitReached) {
+              notes.push('24 MB payload cap reached');
+            }
+            if (ignoredNonDocs > 0) {
+              notes.push(`${ignoredNonDocs} non-document file${ignoredNonDocs === 1 ? '' : 's'} ignored`);
+            }
+            const noteSuffix = notes.length > 0 ? ` (${notes.join('; ')})` : '';
+            const status = wasCancelled
+              ? 'cancelled'
+              : truncated || failedCount > 0 || errors.length > 0
+                ? 'partial'
+                : 'complete';
 
             setIndexing({
               active: false,
-              current: pickedFiles.length,
+              current: processed,
               total: pickedFiles.length,
-              label: indexCancelRef.current
-                ? 'Indexing stopped'
-                : `Indexed folder "${folderTitle}"`,
+              label: wasCancelled
+                ? `Indexing cancelled for "${folderTitle}" — processed ${processed} of ${pickedFiles.length} (${indexedCount} saved)`
+                : truncated
+                  ? `Partially indexed "${folderTitle}"${noteSuffix}`
+                  : `${payload.restored ? 'Restored' : 'Indexed'} folder "${folderTitle}"${noteSuffix}`,
               errors,
+              status,
+              discovered: discoveredFiles,
+              indexed: indexedCount,
+              failed: failedCount,
+              skipped: skippedCount,
+              truncated,
             });
             return;
           }
 
-          // Workspace folder mode
-          setWorkspaceNotice('');
+          // Workspace folder mode: list direct files and single-level subfolders of chosen folder
           setWorkspaceRoot(null);
+          desktopSubfolderHandlesRef.current.clear();
+          currentFolderDocIdRef.current = payload.docId || payload.rootDocId || null;
+          if (!payload.isSubfolder) {
+            setFolderParentStack([]);
+          }
           setWorkspaceName(folderTitle);
           setWorkspaceMode('fs-handle');
 
+          const subs = (payload.subfolders || [])
+            .slice()
+            .sort((a, b) => a.name.localeCompare(b.name));
+          setWorkspaceSubfolders(subs);
+
           const converted: WorkspaceFile[] = [];
           for (const item of pickedFiles) {
+            const sizeKB = Math.max(1, Math.round((item.size || 0) / 1024));
+            const updatedAt = new Date(item.lastModified || Date.now()).toISOString();
+
+            if (item.supported === false) {
+              converted.push({
+                path: item.path,
+                name: item.name,
+                content: `Binary or large file (${sizeKB} KB) — text preview and editing are unavailable for this format.`,
+                size: item.size || 0,
+                updatedAt,
+                origin: 'fs-handle',
+                readOnly: true,
+              });
+              continue;
+            }
+
+            if (item.lazy) {
+              converted.push({
+                path: item.path,
+                name: item.name,
+                content: '',
+                size: item.size || 0,
+                updatedAt,
+                origin: 'fs-handle',
+                needsRead: true,
+              });
+              continue;
+            }
+
             try {
-              const lower = item.name.toLowerCase();
-              let text = '';
-              if (item.encoding === 'base64') {
-                text = await extractTextFromFile(decodeBase64ToFile(item.content, item.name));
-              } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
-                text = await extractTextFromFile(new File([item.content], item.name, {type: 'text/html'}));
-              } else {
-                text = normalizeUnicodeText(item.content);
-              }
+              const text =
+                item.encoding === 'base64'
+                  ? `Binary document (${sizeKB} KB) — use the Knowledge tab to extract and search this document with LiteParse.`
+                  : normalizeUnicodeText(item.content);
               converted.push({
                 path: item.path,
                 name: item.name,
                 content: text,
-                size: item.size,
-                updatedAt: new Date(item.lastModified || Date.now()).toISOString(),
+                size: item.size || 0,
+                updatedAt,
                 origin: 'fs-handle',
+                readOnly: item.encoding === 'base64',
               });
             } catch {
-              // Skip unreadable file
+              converted.push({
+                path: item.path,
+                name: item.name,
+                content: `Unable to read file preview for ${item.name} (${sizeKB} KB).`,
+                size: item.size || 0,
+                updatedAt,
+                origin: 'fs-handle',
+                readOnly: true,
+              });
             }
           }
 
-          setFiles(converted.sort((a, b) => a.path.localeCompare(b.path)));
+          converted.sort((a, b) => a.path.localeCompare(b.path));
+          setFiles(converted);
+
+          const truncationNote = fileLimitReached
+            ? ` Scan limit reached: showing ${converted.length} of ${discoveredFiles} direct files (${skippedByLimit} skipped).`
+            : '';
+
+          if (converted.length === 0) {
+            if (skippedReasons.length > 0) {
+              setWorkspaceNotice(skippedReasons.join(' · '));
+            } else if (subs.length > 0) {
+              setWorkspaceNotice(
+                `Folder "${folderTitle}" has 0 direct files and ${subs.length} subfolder${subs.length === 1 ? '' : 's'}. Tap a subfolder to open it.`,
+              );
+            } else {
+              setWorkspaceNotice(`Folder "${folderTitle}" contains 0 files.`);
+            }
+          } else if (subs.length > 0 || fileLimitReached) {
+            setWorkspaceNotice(
+              `Showing ${converted.length} direct file${converted.length === 1 ? '' : 's'}${
+                subs.length > 0 ? ` and ${subs.length} subfolder${subs.length === 1 ? '' : 's'}` : ''
+              } in "${folderTitle}".${truncationNote}`,
+            );
+          } else {
+            setWorkspaceNotice('');
+          }
         } catch (err) {
           setWorkspaceNotice(
             `Could not read selected folder: ${err instanceof Error ? err.message : String(err)}`,
           );
+        } finally {
+          setIsConnectingFolder(false);
         }
       })();
     };
 
+    const drainPendingFolder = () => {
+      const bridge = getKittaAndroidBridge();
+      if (!bridge?.takePendingFolderResult) return;
+      for (let i = 0; i < 20; i++) {
+        const json = bridge.takePendingFolderResult();
+        if (!json) break;
+        processFolderPayload(json);
+      }
+    };
+
+    win.__kittaOnFolderPicked = processFolderPayload;
+    win.__kittaOnFolderReady = drainPendingFolder;
+
+    // Drain immediately on mount and whenever WebView regains focus after Android picker closes
+    drainPendingFolder();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') drainPendingFolder();
+    };
+    window.addEventListener('focus', drainPendingFolder);
+    document.addEventListener('visibilitychange', onVisibility);
+
     return () => {
       delete win.__kittaOnFolderPicked;
+      delete win.__kittaOnFolderReady;
+      window.removeEventListener('focus', drainPendingFolder);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
+  }, [persistKnowledgeChunks]);
+
+  const handleReadWorkspaceFile = useCallback(async (path: string): Promise<string> => {
+    const bridge = getKittaAndroidBridge();
+    if (!bridge?.readFolderFile) return '';
+    try {
+      const raw = bridge.readFolderFile(path);
+      const parsed = JSON.parse(raw) as {
+        encoding?: 'base64' | 'utf8';
+        content?: string;
+        size?: number;
+        error?: string;
+      };
+      if (parsed.error) {
+        const msg = `Unable to read ${path}: ${parsed.error}`;
+        setFiles((prev) =>
+          prev.map((f) =>
+            f.path === path ? {...f, content: msg, needsRead: false, readOnly: true} : f,
+          ),
+        );
+        return msg;
+      }
+
+      const sizeKB = Math.max(1, Math.round((parsed.size || 0) / 1024));
+      let text = '';
+      if (parsed.encoding === 'base64') {
+        text = `Binary document (${sizeKB} KB) — use the Knowledge tab to extract and search this document with LiteParse.`;
+      } else {
+        text = normalizeUnicodeText(parsed.content || '');
+      }
+
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.path === path
+            ? {
+                ...f,
+                content: text,
+                size: parsed.size ?? f.size,
+                needsRead: false,
+                readOnly: parsed.encoding === 'base64',
+              }
+            : f,
+        ),
+      );
+      return text;
+    } catch (err) {
+      const msg = `Unable to read ${path}: ${err instanceof Error ? err.message : String(err)}`;
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.path === path ? {...f, content: msg, needsRead: false, readOnly: true} : f,
+        ),
+      );
+      return msg;
+    }
   }, []);
 
-  // Files & Workspace handlers (Strictly folder-only selection)
+  // Reads ONLY direct files and direct subfolder names inside one folder (never descends automatically)
+  const scanDesktopDirectorySingleLevel = useCallback(async (dir: FileSystemDirectoryHandle) => {
+    setIsConnectingFolder(true);
+    try {
+      setWorkspaceRoot(dir);
+      currentFolderDocIdRef.current = null;
+      const folderTitle = dir.name || 'Connected Folder';
+      setWorkspaceName(folderTitle);
+      setWorkspaceMode('fs-handle');
+
+      const collected: WorkspaceFile[] = [];
+      const subs: WorkspaceSubfolder[] = [];
+      const subMap = new Map<string, FileSystemDirectoryHandle>();
+      let discoveredFiles = 0;
+      let skippedByLimit = 0;
+      let inspected = 0;
+
+      const iter = (
+        dir as unknown as {entries: () => AsyncIterable<[string, FileSystemHandle]>}
+      ).entries();
+      for await (const [name, entry] of iter) {
+        if (inspected >= MAX_BROWSER_ENTRIES_INSPECT) break;
+        inspected++;
+        if (name.startsWith('.')) continue;
+        if (entry.kind !== 'file') {
+          subs.push({name, docId: name});
+          subMap.set(name, entry as FileSystemDirectoryHandle);
+          continue;
+        }
+        discoveredFiles++;
+        if (collected.length >= MAX_BROWSER_FILES_SCAN) {
+          skippedByLimit++;
+          continue;
+        }
+        try {
+          const f = await (entry as FileSystemFileHandle).getFile();
+          const sizeKB = Math.max(1, Math.round(f.size / 1024));
+          const isOfficeDoc = /\.(pdf|docx|xlsx)$/i.test(name);
+          if (isOfficeDoc || !isSupportedKnowledgeFile(name) || f.size > 4 * 1024 * 1024) {
+            collected.push({
+              path: name,
+              name,
+              content: isOfficeDoc
+                ? `Binary document (${sizeKB} KB) — use the Knowledge tab to extract and search this document with LiteParse.`
+                : `Binary or large file (${sizeKB} KB) — text preview and editing are unavailable for this format.`,
+              size: f.size,
+              updatedAt: new Date(f.lastModified).toISOString(),
+              origin: 'fs-handle',
+              readOnly: true,
+            });
+            continue;
+          }
+          const text = normalizeUnicodeText(await f.text());
+          collected.push({
+            path: name,
+            name,
+            content: text,
+            size: f.size,
+            updatedAt: new Date(f.lastModified).toISOString(),
+            origin: 'fs-handle',
+          });
+        } catch {
+          collected.push({
+            path: name,
+            name,
+            content: `Unable to read file preview for ${name}.`,
+            size: 0,
+            updatedAt: new Date().toISOString(),
+            origin: 'fs-handle',
+            readOnly: true,
+          });
+        }
+      }
+
+      const fileLimitReached = skippedByLimit > 0;
+      const truncationNote = fileLimitReached
+        ? ` Scan limit reached: showing ${collected.length} of ${discoveredFiles} direct files (${skippedByLimit} skipped).`
+        : '';
+
+      desktopSubfolderHandlesRef.current = subMap;
+      subs.sort((a, b) => a.name.localeCompare(b.name));
+      setWorkspaceSubfolders(subs);
+      setFiles(collected.sort((a, b) => a.path.localeCompare(b.path)));
+      if (collected.length === 0) {
+        setWorkspaceNotice(
+          subs.length > 0
+            ? `Folder "${folderTitle}" has 0 direct files and ${subs.length} subfolder${subs.length === 1 ? '' : 's'}. Tap a subfolder to open it.`
+            : `Folder "${folderTitle}" contains 0 files.`,
+        );
+      } else if (subs.length > 0 || fileLimitReached) {
+        setWorkspaceNotice(
+          `Showing ${collected.length} direct file${collected.length === 1 ? '' : 's'}${
+            subs.length > 0 ? ` and ${subs.length} subfolder${subs.length === 1 ? '' : 's'}` : ''
+          } in "${folderTitle}".${truncationNote}`,
+        );
+      } else {
+        setWorkspaceNotice('');
+      }
+      const pkgs = await scanLocalWorkspaceModels(dir);
+      setLocalPackages(pkgs);
+    } finally {
+      setIsConnectingFolder(false);
+    }
+  }, []);
+
+  // Files & Workspace handlers (Strictly single-folder-at-a-time navigation)
   const handleConnectFolder = useCallback(async () => {
     setWorkspaceNotice('');
     const bridge = getKittaAndroidBridge();
     if (bridge?.pickFolder) {
+      setIsConnectingFolder(true);
       bridge.pickFolder('workspace');
       return;
     }
@@ -839,104 +1439,144 @@ export default function App() {
 
     try {
       const dir = await picker();
-      setWorkspaceRoot(dir);
-      setWorkspaceName(dir.name || 'Connected Folder');
-      setWorkspaceMode('fs-handle');
-
-      // Read top-level & nested text/document files safely
-      const collected: WorkspaceFile[] = [];
-      async function scanDir(handle: FileSystemDirectoryHandle, prefix = '', depth = 0) {
-        if (depth > 3 || collected.length >= 120) return;
-        const iter = (
-          handle as unknown as {entries: () => AsyncIterable<[string, FileSystemHandle]>}
-        ).entries();
-        for await (const [name, entry] of iter) {
-          if (name.startsWith('.') || name === 'node_modules' || name === 'dist') continue;
-          const rel = prefix ? `${prefix}/${name}` : name;
-          if (entry.kind === 'directory') {
-            await scanDir(entry as FileSystemDirectoryHandle, rel, depth + 1);
-          } else if (isSupportedKnowledgeFile(name)) {
-            try {
-              const f = await (entry as FileSystemFileHandle).getFile();
-              if (f.size <= 2 * 1024 * 1024) {
-                const text = await extractTextFromFile(f);
-                collected.push({
-                  path: rel,
-                  name,
-                  content: text,
-                  size: f.size,
-                  updatedAt: new Date(f.lastModified).toISOString(),
-                  origin: 'fs-handle',
-                });
-              }
-            } catch {
-              // Skip unreadable file
-            }
-          }
-        }
-      }
-
-      await scanDir(dir);
-      setFiles(collected.sort((a, b) => a.path.localeCompare(b.path)));
-      const pkgs = await scanLocalWorkspaceModels(dir);
-      setLocalPackages(pkgs);
+      setFolderParentStack([]);
+      await scanDesktopDirectorySingleLevel(dir);
     } catch {
       // User cancelled picker
     }
-  }, []);
+  }, [scanDesktopDirectorySingleLevel]);
 
-  const handleImportWorkspaceFiles = useCallback(async (fileList: FileList) => {
-    const imported: WorkspaceFile[] = [];
-    for (const file of Array.from(fileList)) {
-      if (!isSupportedKnowledgeFile(file.name)) continue;
-      try {
-        const text = await extractTextFromFile(file);
-        const relPath =
-          (file as File & {webkitRelativePath?: string}).webkitRelativePath || file.name;
-        const entry: WorkspaceFile = {
-          path: relPath,
-          name: file.name,
-          content: text,
-          size: file.size,
-          updatedAt: new Date().toISOString(),
-          origin: 'vault',
-        };
-        await saveVaultFile(entry);
-        imported.push(entry);
-      } catch {
-        // Skip unreadable
-      }
-    }
-    if (imported.length > 0) {
-      const updated = await loadVaultFiles();
-      setFiles(updated);
-    }
-  }, []);
-
-  const handleCreateFile = useCallback(async (path: string, content: string) => {
-    const name = path.split('/').pop() || path;
-    const entry: WorkspaceFile = {
-      path,
-      name,
-      content,
-      size: new Blob([content]).size,
-      updatedAt: new Date().toISOString(),
-      origin: 'vault',
-    };
-    await saveVaultFile(entry);
-    const updated = await loadVaultFiles();
-    setFiles(updated);
-  }, []);
-
-  const handleSaveFile = useCallback(
-    async (path: string, content: string) => {
-      const existing = files.find((f) => f.path === path);
+  const handleOpenSubfolder = useCallback(
+    async (sub: WorkspaceSubfolder) => {
       const bridge = getKittaAndroidBridge();
-      if (existing?.origin === 'fs-handle' && bridge?.saveFile) {
-        bridge.saveFile(path, content);
-      } else if (existing?.origin === 'fs-handle' && workspaceRoot) {
+      if (bridge?.openSubfolder && currentFolderDocIdRef.current) {
+        const parentDocId = currentFolderDocIdRef.current;
+        setFolderParentStack((prev) => [...prev, {docId: parentDocId, name: workspaceName}]);
+        setIsConnectingFolder(true);
+        bridge.openSubfolder(sub.docId);
+        return;
+      }
+
+      const desktopDir = desktopSubfolderHandlesRef.current.get(sub.docId);
+      if (desktopDir && workspaceRoot) {
+        setFolderParentStack((prev) => [...prev, workspaceRoot]);
+        await scanDesktopDirectorySingleLevel(desktopDir);
+      }
+    },
+    [scanDesktopDirectorySingleLevel, workspaceName, workspaceRoot],
+  );
+
+  const handleNavigateFolderUp = useCallback(async () => {
+    if (folderParentStack.length === 0) return;
+    const parent = folderParentStack[folderParentStack.length - 1];
+    setFolderParentStack((prev) => prev.slice(0, -1));
+
+    const bridge = getKittaAndroidBridge();
+    if ('docId' in parent && bridge?.openSubfolder) {
+      setIsConnectingFolder(true);
+      bridge.openSubfolder(parent.docId);
+      return;
+    }
+
+    if (!('docId' in parent)) {
+      await scanDesktopDirectorySingleLevel(parent);
+    }
+  }, [folderParentStack, scanDesktopDirectorySingleLevel]);
+
+  const handleDisconnectFolder = useCallback(async () => {
+    const bridge = getKittaAndroidBridge();
+    setWorkspaceRoot(null);
+    currentFolderDocIdRef.current = null;
+    desktopSubfolderHandlesRef.current.clear();
+    setFolderParentStack([]);
+    setWorkspaceSubfolders([]);
+    setWorkspaceMode('vault');
+    setWorkspaceName('Kitta Device Vault');
+    setWorkspaceNotice('');
+    bridge?.disconnectFolder?.();
+    setFiles(await loadVaultFiles());
+  }, []);
+
+  const handleImportWorkspaceFiles = useCallback(
+    async (fileList: FileList) => {
+      const imported: WorkspaceFile[] = [];
+      const writeToConnectedRoot = workspaceMode === 'fs-handle' && Boolean(workspaceRoot);
+
+      for (const file of Array.from(fileList)) {
+        if (!isSupportedKnowledgeFile(file.name) || /\.(pdf|docx|xlsx)$/i.test(file.name)) continue;
         try {
-          const parts = path.split('/');
+          const text = normalizeUnicodeText(await file.text());
+          const relPath =
+            (file as File & {webkitRelativePath?: string}).webkitRelativePath || file.name;
+          let savedToFs = false;
+
+          if (writeToConnectedRoot && workspaceRoot) {
+            try {
+              const fh = await workspaceRoot.getFileHandle(file.name, {create: true});
+              const writable = await (fh as FileSystemFileHandle & {
+                createWritable: () => Promise<{write: (s: string) => Promise<void>; close: () => Promise<void>}>;
+              }).createWritable();
+              await writable.write(text);
+              await writable.close();
+              savedToFs = true;
+            } catch {
+              savedToFs = false;
+            }
+          }
+
+          const entry: WorkspaceFile = {
+            path: savedToFs ? file.name : relPath,
+            name: file.name,
+            content: text,
+            size: file.size,
+            updatedAt: new Date().toISOString(),
+            origin: savedToFs ? 'fs-handle' : 'vault',
+          };
+          if (!savedToFs) {
+            await saveVaultFile(entry);
+          }
+          imported.push(entry);
+        } catch {
+          // Skip unreadable
+        }
+      }
+
+      if (imported.length > 0) {
+        if (writeToConnectedRoot && imported.every((item) => item.origin === 'fs-handle')) {
+          setFiles((prev) => {
+            const byPath = new Map(prev.map((f) => [f.path, f]));
+            for (const item of imported) byPath.set(item.path, item);
+            return [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+          });
+        } else {
+          if (workspaceMode === 'fs-handle') {
+            setWorkspaceRoot(null);
+            currentFolderDocIdRef.current = null;
+            desktopSubfolderHandlesRef.current.clear();
+            setFolderParentStack([]);
+            setWorkspaceSubfolders([]);
+            setWorkspaceMode('vault');
+            setWorkspaceName('Kitta Device Vault');
+            setWorkspaceNotice(
+              'Switched to Kitta Device Vault to display newly imported files.',
+            );
+          }
+          const updated = await loadVaultFiles();
+          setFiles(updated);
+        }
+      }
+    },
+    [workspaceMode, workspaceRoot],
+  );
+
+  const handleCreateFile = useCallback(
+    async (path: string, content: string) => {
+      const name = path.split('/').pop() || path;
+      let savedToFs = false;
+
+      if (workspaceMode === 'fs-handle' && workspaceRoot) {
+        try {
+          const parts = path.split('/').filter(Boolean);
           let cur: FileSystemDirectoryHandle = workspaceRoot;
           for (let i = 0; i < parts.length - 1; i++) {
             cur = await cur.getDirectoryHandle(parts[i], {create: true});
@@ -947,10 +1587,80 @@ export default function App() {
           }).createWritable();
           await writable.write(content);
           await writable.close();
+          savedToFs = true;
         } catch {
-          // Fallback to vault copy
+          savedToFs = false;
         }
       }
+
+      const entry: WorkspaceFile = {
+        path,
+        name,
+        content,
+        size: new Blob([content]).size,
+        updatedAt: new Date().toISOString(),
+        origin: savedToFs ? 'fs-handle' : 'vault',
+      };
+
+      if (savedToFs) {
+        setFiles((prev) => {
+          const byPath = new Map(prev.map((f) => [f.path, f]));
+          byPath.set(entry.path, entry);
+          return [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+        });
+        return;
+      }
+
+      await saveVaultFile(entry);
+      if (workspaceMode === 'fs-handle') {
+        setWorkspaceRoot(null);
+        currentFolderDocIdRef.current = null;
+        desktopSubfolderHandlesRef.current.clear();
+        setFolderParentStack([]);
+        setWorkspaceSubfolders([]);
+        setWorkspaceMode('vault');
+        setWorkspaceName('Kitta Device Vault');
+        setWorkspaceNotice(`Created "${name}" in Kitta Device Vault.`);
+      }
+      const updated = await loadVaultFiles();
+      setFiles(updated);
+    },
+    [workspaceMode, workspaceRoot],
+  );
+
+  const handleSaveFile = useCallback(
+    async (path: string, content: string) => {
+      const existing = files.find((f) => f.path === path);
+      const bridge = getKittaAndroidBridge();
+      let savedToDisk = false;
+
+      if (existing?.origin === 'fs-handle' && bridge?.saveFile) {
+        try {
+          savedToDisk = Boolean(bridge.saveFile(path, content));
+        } catch {
+          savedToDisk = false;
+        }
+      } else if (existing?.origin === 'fs-handle' && workspaceRoot) {
+        try {
+          const parts = path.split('/').filter(Boolean);
+          let cur: FileSystemDirectoryHandle = workspaceRoot;
+          for (let i = 0; i < parts.length - 1; i++) {
+            cur = await cur.getDirectoryHandle(parts[i], {create: true});
+          }
+          const fh = await cur.getFileHandle(parts[parts.length - 1], {create: true});
+          const writable = await (fh as FileSystemFileHandle & {
+            createWritable: () => Promise<{write: (s: string) => Promise<void>; close: () => Promise<void>}>;
+          }).createWritable();
+          await writable.write(content);
+          await writable.close();
+          savedToDisk = true;
+        } catch {
+          savedToDisk = false;
+        }
+      }
+
+      const resolvedOrigin: WorkspaceFile['origin'] =
+        existing?.origin === 'fs-handle' && savedToDisk ? 'fs-handle' : 'vault';
 
       const updatedFile: WorkspaceFile = {
         path,
@@ -958,28 +1668,66 @@ export default function App() {
         content,
         size: new Blob([content]).size,
         updatedAt: new Date().toISOString(),
-        origin: existing?.origin || 'vault',
+        origin: resolvedOrigin,
       };
-      if (updatedFile.origin === 'vault') {
+      if (resolvedOrigin === 'vault') {
         await saveVaultFile(updatedFile);
+        if (existing?.origin === 'fs-handle' && !savedToDisk) {
+          setWorkspaceNotice(
+            `Could not write "${updatedFile.name}" directly to the device folder; saved a local copy in Device Vault instead.`,
+          );
+        }
       }
       setFiles((prev) => prev.map((f) => (f.path === path ? updatedFile : f)));
 
-      // Sync file into knowledge index seamlessly
-      setKnowledgeChunks((prev) => {
-        const filtered = prev.filter((c) => c.source !== path);
+      // Update Knowledge Base chunks only if this file is already indexed in Knowledge Search
+      const currentChunks = knowledgeChunksRef.current;
+      if (currentChunks.some((c) => c.source === path)) {
+        const filtered = currentChunks.filter((c) => c.source !== path);
         const next = [...filtered, ...createChunksForDocument(path, content)];
-        void saveKnowledgeChunks(next);
-        return next;
-      });
+        try {
+          await persistKnowledgeChunks(next);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setIndexing({
+            active: false,
+            current: 0,
+            total: 1,
+            label: `Saved file, but failed to update Knowledge Base index: ${msg}`,
+            errors: [msg],
+            status: 'error',
+          });
+        }
+      }
     },
-    [files, workspaceRoot],
+    [files, persistKnowledgeChunks, workspaceRoot],
   );
 
-  const handleDeleteFile = useCallback(async (path: string) => {
-    await deleteVaultFile(path);
-    setFiles((prev) => prev.filter((f) => f.path !== path));
-  }, []);
+  const handleDeleteFile = useCallback(
+    async (path: string) => {
+      await deleteVaultFile(path);
+      setFiles((prev) => prev.filter((f) => f.path !== path));
+
+      const currentChunks = knowledgeChunksRef.current;
+      if (currentChunks.some((c) => c.source === path)) {
+        const next = currentChunks.filter((c) => c.source !== path);
+        try {
+          await persistKnowledgeChunks(next);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setIndexing({
+            active: false,
+            current: 0,
+            total: 0,
+            label: `Deleted file, but failed to prune Knowledge Base index: ${msg}`,
+            errors: [msg],
+            status: 'error',
+          });
+        }
+      }
+    },
+    [persistKnowledgeChunks],
+  );
 
   // Project AI grounded Q&A
   const handleAskProject = useCallback(
@@ -1059,67 +1807,125 @@ export default function App() {
   );
 
   // Knowledge Base indexing (LiteParse Kannada/Devanagari/English)
-  const handleImportKnowledgeFiles = useCallback(async (fileList: FileList) => {
-    const list = Array.from(fileList);
-    if (!list.length) return;
-    indexCancelRef.current = false;
+  const handleImportKnowledgeFiles = useCallback(
+    async (fileList: FileList) => {
+      const list = Array.from(fileList);
+      if (!list.length) return;
+      indexCancelRef.current = false;
 
-    const errors: string[] = [];
-    const newChunksBySource = new Map<string, KnowledgeChunk[]>();
+      const errors: string[] = [];
+      const newChunksBySource = new Map<string, KnowledgeChunk[]>();
+      let processed = 0;
+      let indexedCount = 0;
+      let failedCount = 0;
+      let skippedCount = 0;
 
-    setIndexing({
-      active: true,
-      current: 0,
-      total: list.length,
-      label: 'Parsing documents with LiteParse…',
-      errors: [],
-    });
-
-    for (let i = 0; i < list.length; i++) {
-      if (indexCancelRef.current) break;
-      const file = list[i];
-      const rel = (file as File & {webkitRelativePath?: string}).webkitRelativePath || file.name;
       setIndexing({
         active: true,
-        current: i + 1,
+        current: 0,
         total: list.length,
-        label: `Indexing ${rel}`,
-        errors: [...errors],
+        label: 'Parsing documents with LiteParse…',
+        errors: [],
+        status: 'running',
+        discovered: list.length,
       });
 
-      if (!isSupportedKnowledgeFile(file.name)) {
-        errors.push(`${rel}: Unsupported format`);
-        continue;
-      }
+      for (let i = 0; i < list.length; i++) {
+        if (indexCancelRef.current) break;
+        const file = list[i];
+        const rel = (file as File & {webkitRelativePath?: string}).webkitRelativePath || file.name;
+        processed++;
+        setIndexing({
+          active: true,
+          current: processed,
+          total: list.length,
+          label: `Indexing ${rel}`,
+          errors: [...errors],
+          status: 'running',
+          discovered: list.length,
+          indexed: indexedCount,
+          failed: failedCount,
+          skipped: skippedCount,
+        });
 
-      try {
-        const text = await extractTextFromFile(file);
-        if (!text.trim()) {
-          errors.push(`${rel}: Empty or unreadable text`);
+        if (!isSupportedKnowledgeFile(file.name)) {
+          skippedCount++;
+          errors.push(`${rel}: Unsupported format`);
           continue;
         }
-        newChunksBySource.set(rel, createChunksForDocument(rel, text));
-      } catch (err) {
-        errors.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
+        if (file.size > MAX_BROWSER_KNOWLEDGE_FILE_BYTES) {
+          skippedCount++;
+          errors.push(`${rel}: Exceeds 8 MB limit`);
+          continue;
+        }
 
-    setKnowledgeChunks((prev) => {
-      const remaining = prev.filter((c) => !newChunksBySource.has(c.source));
+        try {
+          const text = await extractTextFromFile(file);
+          if (!text.trim()) {
+            failedCount++;
+            errors.push(`${rel}: Empty or unreadable text`);
+            continue;
+          }
+          newChunksBySource.set(rel, createChunksForDocument(rel, text));
+          indexedCount++;
+        } catch (err) {
+          failedCount++;
+          errors.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      const prevChunks = knowledgeChunksRef.current;
+      const remaining = prevChunks.filter((c) => !newChunksBySource.has(c.source));
       const added = [...newChunksBySource.values()].flat();
       const merged = [...remaining, ...added];
-      void saveKnowledgeChunks(merged);
-      return merged;
-    });
 
-    setIndexing({
-      active: false,
-      current: list.length,
-      total: list.length,
-      label: indexCancelRef.current ? 'Indexing stopped' : 'Indexing complete',
-      errors,
-    });
-  }, []);
+      try {
+        await persistKnowledgeChunks(merged);
+      } catch (storageErr) {
+        const errMsg = `Storage write failed: ${
+          storageErr instanceof Error ? storageErr.message : String(storageErr)
+        }`;
+        setIndexing({
+          active: false,
+          current: processed,
+          total: list.length,
+          label: 'Failed to save Knowledge Base to device storage',
+          errors: [errMsg, ...errors],
+          status: 'error',
+          discovered: list.length,
+          indexed: indexedCount,
+          failed: failedCount,
+          skipped: skippedCount,
+        });
+        return;
+      }
+
+      const wasCancelled = indexCancelRef.current;
+      const status = wasCancelled
+        ? 'cancelled'
+        : failedCount > 0 || skippedCount > 0
+          ? 'partial'
+          : 'complete';
+
+      setIndexing({
+        active: false,
+        current: processed,
+        total: list.length,
+        label: wasCancelled
+          ? `Indexing cancelled — processed ${processed} of ${list.length} (${indexedCount} saved)`
+          : status === 'partial'
+            ? `Indexed ${indexedCount} of ${list.length} files (${skippedCount} skipped, ${failedCount} failed)`
+            : `Indexing complete (${indexedCount} ${indexedCount === 1 ? 'document' : 'documents'} saved)`,
+        errors,
+        status,
+        discovered: list.length,
+        indexed: indexedCount,
+        failed: failedCount,
+        skipped: skippedCount,
+      });
+    },
+    [persistKnowledgeChunks],
+  );
 
   const handleAddKnowledgeFolder = useCallback(async () => {
     const bridge = getKittaAndroidBridge();
@@ -1139,6 +1945,7 @@ export default function App() {
         errors: [
           'Folder selection requires the Kitta Android app or Desktop Chrome/Edge. Use "Add files" in this browser.',
         ],
+        status: 'error',
       });
       return;
     }
@@ -1148,114 +1955,322 @@ export default function App() {
       indexCancelRef.current = false;
       const errors: string[] = [];
       const scannedFiles: Array<{rel: string; file: File}> = [];
+      let discoveredFiles = 0;
+      let skippedSubfolders = 0;
+      let ignoredNonDocs = 0;
+      let skippedByLimit = 0;
+      let skippedBySize = 0;
+      let inspected = 0;
 
-      async function walk(handle: FileSystemDirectoryHandle, prefix = '', depth = 0) {
-        if (depth > 4 || scannedFiles.length >= 200) return;
-        const iter = (
-          handle as unknown as {entries: () => AsyncIterable<[string, FileSystemHandle]>}
-        ).entries();
-        for await (const [name, entry] of iter) {
-          if (name.startsWith('.') || name === 'node_modules' || name === 'dist' || name === 'build') {
+      // Read ONLY direct files inside the selected folder (no subfolder descent)
+      const iter = (
+        dir as unknown as {entries: () => AsyncIterable<[string, FileSystemHandle]>}
+      ).entries();
+      for await (const [name, entry] of iter) {
+        if (inspected >= MAX_BROWSER_ENTRIES_INSPECT) break;
+        inspected++;
+        if (name.startsWith('.')) continue;
+        if (entry.kind !== 'file') {
+          skippedSubfolders++;
+          continue;
+        }
+        discoveredFiles++;
+        if (!isSupportedKnowledgeFile(name)) {
+          ignoredNonDocs++;
+          continue;
+        }
+        if (scannedFiles.length >= MAX_BROWSER_FILES_SCAN) {
+          skippedByLimit++;
+          continue;
+        }
+        try {
+          const f = await (entry as FileSystemFileHandle).getFile();
+          if (f.size > MAX_BROWSER_KNOWLEDGE_FILE_BYTES) {
+            skippedBySize++;
+            errors.push(`${name}: Exceeds 8 MB limit`);
             continue;
           }
-          const rel = prefix ? `${prefix}/${name}` : name;
-          if (entry.kind === 'directory') {
-            await walk(entry as FileSystemDirectoryHandle, rel, depth + 1);
-          } else if (isSupportedKnowledgeFile(name)) {
-            try {
-              const f = await (entry as FileSystemFileHandle).getFile();
-              scannedFiles.push({rel, file: f});
-            } catch {
-              errors.push(`${rel}: Unable to read file`);
-            }
-          }
+          scannedFiles.push({rel: name, file: f});
+        } catch {
+          errors.push(`${name}: Unable to read file`);
         }
       }
 
-      await walk(dir);
+      const fileLimitReached = skippedByLimit > 0;
+      const depthLimitReached = skippedSubfolders > 0;
+      if (fileLimitReached) {
+        errors.push(
+          `Scan limit reached (${MAX_BROWSER_FILES_SCAN} files): ${skippedByLimit} additional file(s) not processed.`,
+        );
+      }
+      if (depthLimitReached) {
+        errors.push(
+          `Single-folder scan scope: ${skippedSubfolders} subfolder(s) were not descended automatically.`,
+        );
+      }
+
+      const skippedCount = skippedByLimit + skippedBySize + ignoredNonDocs;
       const newChunksBySource = new Map<string, KnowledgeChunk[]>();
+      let processed = 0;
+      let indexedCount = 0;
+      let failedCount = 0;
+
       setIndexing({
         active: true,
         current: 0,
         total: scannedFiles.length,
         label: `Indexing folder "${dir.name}"…`,
         errors: [],
+        status: 'running',
+        discovered: discoveredFiles,
       });
 
       for (let i = 0; i < scannedFiles.length; i++) {
         if (indexCancelRef.current) break;
         const {rel, file} = scannedFiles[i];
+        processed++;
         setIndexing({
           active: true,
-          current: i + 1,
+          current: processed,
           total: scannedFiles.length,
           label: `Indexing ${rel}`,
           errors: [...errors],
+          status: 'running',
+          discovered: discoveredFiles,
+          indexed: indexedCount,
+          failed: failedCount,
+          skipped: skippedCount,
         });
         try {
           const text = await extractTextFromFile(file);
           if (!text.trim()) {
+            failedCount++;
             errors.push(`${rel}: Empty or unreadable text`);
             continue;
           }
           newChunksBySource.set(rel, createChunksForDocument(rel, text));
+          indexedCount++;
         } catch (err) {
+          failedCount++;
           errors.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
 
-      setKnowledgeChunks((prev) => {
-        const remaining = prev.filter((c) => !newChunksBySource.has(c.source));
-        const added = [...newChunksBySource.values()].flat();
-        const merged = [...remaining, ...added];
-        void saveKnowledgeChunks(merged);
-        return merged;
-      });
+      const prevChunks = knowledgeChunksRef.current;
+      const remaining = prevChunks.filter((c) => !newChunksBySource.has(c.source));
+      const added = [...newChunksBySource.values()].flat();
+      const merged = [...remaining, ...added];
+
+      try {
+        await persistKnowledgeChunks(merged);
+      } catch (storageErr) {
+        const errMsg = `Storage write failed: ${
+          storageErr instanceof Error ? storageErr.message : String(storageErr)
+        }`;
+        setIndexing({
+          active: false,
+          current: processed,
+          total: scannedFiles.length,
+          label: `Failed to save Knowledge Base for "${dir.name}"`,
+          errors: [errMsg, ...errors],
+          status: 'error',
+          discovered: discoveredFiles,
+          indexed: indexedCount,
+          failed: failedCount,
+          skipped: skippedCount,
+          truncated: fileLimitReached || depthLimitReached,
+        });
+        return;
+      }
+
+      const wasCancelled = indexCancelRef.current;
+      const truncated = fileLimitReached || depthLimitReached;
+      const notes: string[] = [];
+      if (fileLimitReached) {
+        notes.push(`truncated at ${MAX_BROWSER_FILES_SCAN}-file limit (${skippedByLimit} skipped)`);
+      }
+      if (depthLimitReached) {
+        notes.push(`${skippedSubfolders} subfolder${skippedSubfolders === 1 ? '' : 's'} not descended`);
+      }
+      if (ignoredNonDocs > 0) {
+        notes.push(`${ignoredNonDocs} non-document file${ignoredNonDocs === 1 ? '' : 's'} ignored`);
+      }
+      const noteSuffix = notes.length > 0 ? ` (${notes.join('; ')})` : '';
+      const status = wasCancelled
+        ? 'cancelled'
+        : truncated || failedCount > 0 || errors.length > 0
+          ? 'partial'
+          : 'complete';
 
       setIndexing({
         active: false,
-        current: scannedFiles.length,
+        current: processed,
         total: scannedFiles.length,
-        label: indexCancelRef.current ? 'Indexing stopped' : `Indexed folder "${dir.name}"`,
+        label: wasCancelled
+          ? `Indexing cancelled for "${dir.name}" — processed ${processed} of ${scannedFiles.length} (${indexedCount} saved)`
+          : truncated
+            ? `Partially indexed "${dir.name}"${noteSuffix}`
+            : `Indexed folder "${dir.name}"${noteSuffix}`,
         errors,
+        status,
+        discovered: discoveredFiles,
+        indexed: indexedCount,
+        failed: failedCount,
+        skipped: skippedCount,
+        truncated,
       });
     } catch {
       // User cancelled picker
     }
-  }, []);
+  }, [persistKnowledgeChunks]);
 
   const handleIndexWorkspaceFiles = useCallback(async () => {
-    if (!files.length) return;
+    const indexable = files.filter((f) => isSupportedKnowledgeFile(f.name));
+    if (!indexable.length) return;
+    indexCancelRef.current = false;
+
     setIndexing({
       active: true,
       current: 0,
-      total: files.length,
-      label: 'Syncing workspace files to Knowledge Base…',
+      total: indexable.length,
+      label: 'Indexing workspace documents with LiteParse…',
       errors: [],
+      status: 'running',
+      discovered: files.length,
     });
 
-    const synced = files.flatMap((f) => createChunksForDocument(f.path, f.content));
-    setKnowledgeChunks((prev) => {
-      const wsPaths = new Set(files.map((f) => f.path));
-      const kept = prev.filter((c) => !wsPaths.has(c.source));
-      const merged = [...kept, ...synced];
-      void saveKnowledgeChunks(merged);
-      return merged;
-    });
+    const syncedBySource = new Map<string, KnowledgeChunk[]>();
+    const errors: string[] = [];
+    const bridge = getKittaAndroidBridge();
+    let processed = 0;
+    let indexedCount = 0;
+    let failedCount = 0;
+    const skippedCount = files.length - indexable.length;
+
+    for (let i = 0; i < indexable.length; i++) {
+      if (indexCancelRef.current) break;
+      const f = indexable[i];
+      processed++;
+      setIndexing({
+        active: true,
+        current: processed,
+        total: indexable.length,
+        label: `Syncing ${f.path}`,
+        errors: [...errors],
+        status: 'running',
+        discovered: files.length,
+        indexed: indexedCount,
+        failed: failedCount,
+        skipped: skippedCount,
+      });
+      try {
+        let extracted = '';
+        const isBinaryDoc = /\.(pdf|docx|xlsx)$/i.test(f.name);
+        if (isBinaryDoc) {
+          if (f.origin === 'fs-handle' && bridge?.readFolderFile) {
+            const parsed = JSON.parse(bridge.readFolderFile(f.path)) as {
+              encoding?: 'base64' | 'utf8';
+              content?: string;
+            };
+            if (parsed.encoding === 'base64' && parsed.content) {
+              extracted = await extractTextFromFile(decodeBase64ToFile(parsed.content, f.name));
+            }
+          } else if (f.origin === 'fs-handle' && workspaceRoot) {
+            const fh = await workspaceRoot.getFileHandle(f.name);
+            extracted = await extractTextFromFile(await fh.getFile());
+          }
+        } else {
+          const rawText = f.needsRead ? await handleReadWorkspaceFile(f.path) : f.content;
+          if (/\.(html?|rtf)$/i.test(f.name)) {
+            extracted = await extractTextFromFile(new File([rawText], f.name, {type: 'text/html'}));
+          } else {
+            extracted = normalizeUnicodeText(rawText);
+          }
+        }
+
+        if (extracted.trim()) {
+          syncedBySource.set(f.path, createChunksForDocument(f.path, extracted));
+          indexedCount++;
+        } else {
+          failedCount++;
+          errors.push(`${f.path}: Empty or unreadable text`);
+        }
+      } catch (err) {
+        failedCount++;
+        errors.push(`${f.path}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const prevChunks = knowledgeChunksRef.current;
+    const processedPaths = new Set(indexable.slice(0, processed).map((f) => f.path));
+    const kept = prevChunks.filter((c) => !processedPaths.has(c.source));
+    const merged = [...kept, ...[...syncedBySource.values()].flat()];
+
+    try {
+      await persistKnowledgeChunks(merged);
+    } catch (storageErr) {
+      const errMsg = `Storage write failed: ${
+        storageErr instanceof Error ? storageErr.message : String(storageErr)
+      }`;
+      setIndexing({
+        active: false,
+        current: processed,
+        total: indexable.length,
+        label: 'Failed to save synced workspace documents',
+        errors: [errMsg, ...errors],
+        status: 'error',
+        discovered: files.length,
+        indexed: indexedCount,
+        failed: failedCount,
+        skipped: skippedCount,
+      });
+      return;
+    }
+
+    const wasCancelled = indexCancelRef.current;
+    const status = wasCancelled ? 'cancelled' : failedCount > 0 ? 'partial' : 'complete';
 
     setIndexing({
       active: false,
-      current: files.length,
-      total: files.length,
-      label: 'Workspace synced',
-      errors: [],
+      current: processed,
+      total: indexable.length,
+      label: wasCancelled
+        ? `Workspace sync cancelled — processed ${processed} of ${indexable.length} (${indexedCount} saved)`
+        : failedCount > 0
+          ? `Workspace sync partial — saved ${indexedCount} of ${indexable.length} documents (${failedCount} failed)`
+          : `Workspace documents indexed and saved (${indexedCount})`,
+      errors,
+      status,
+      discovered: files.length,
+      indexed: indexedCount,
+      failed: failedCount,
+      skipped: skippedCount,
     });
-  }, [files]);
+  }, [files, handleReadWorkspaceFile, persistKnowledgeChunks, workspaceRoot]);
 
   const handleClearKnowledge = useCallback(async () => {
-    setKnowledgeChunks([]);
-    await saveKnowledgeChunks([]);
-  }, []);
+    try {
+      await persistKnowledgeChunks([]);
+      setIndexing({
+        active: false,
+        current: 0,
+        total: 0,
+        label: 'Knowledge index cleared',
+        errors: [],
+        status: 'idle',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setIndexing({
+        active: false,
+        current: 0,
+        total: 0,
+        label: `Failed to clear Knowledge Base: ${msg}`,
+        errors: [msg],
+        status: 'error',
+      });
+    }
+  }, [persistKnowledgeChunks]);
 
   const handleNewChat = useCallback(() => {
     const fresh = createEmptySession();
@@ -1265,20 +2280,19 @@ export default function App() {
 
   const handleDeleteSession = useCallback(
     (id: string) => {
-      setSessions((prev) => {
-        const filtered = prev.filter((s) => s.id !== id);
-        if (filtered.length === 0) {
-          const fresh = createEmptySession();
-          setActiveSessionId(fresh.id);
-          return [fresh];
-        }
-        if (activeSessionId === id) {
-          setActiveSessionId(filtered[0].id);
-        }
-        return filtered;
-      });
+      const filtered = sessions.filter((s) => s.id !== id);
+      if (filtered.length === 0) {
+        const fresh = createEmptySession();
+        setSessions([fresh]);
+        setActiveSessionId(fresh.id);
+        return;
+      }
+      setSessions(filtered);
+      if (activeSessionId === id) {
+        setActiveSessionId(filtered[0].id);
+      }
     },
-    [activeSessionId],
+    [activeSessionId, sessions],
   );
 
   const folderPickerSupported = Boolean(
@@ -1393,15 +2407,22 @@ export default function App() {
         {activeTab === 'files' && (
           <FilesView
             files={files}
+            subfolders={workspaceSubfolders}
+            canNavigateUp={folderParentStack.length > 0}
             workspaceMode={workspaceMode}
             workspaceName={workspaceName}
             folderPickerSupported={folderPickerSupported}
             workspaceNotice={workspaceNotice}
+            isConnectingFolder={isConnectingFolder}
             activeModelId={activeModelId}
             isGenerating={isGenerating}
             projectAnswer={projectAnswer}
             onConnectFolder={handleConnectFolder}
+            onOpenSubfolder={handleOpenSubfolder}
+            onNavigateUp={handleNavigateFolderUp}
+            onDisconnectFolder={handleDisconnectFolder}
             onImportFiles={handleImportWorkspaceFiles}
+            onReadFile={handleReadWorkspaceFile}
             onCreateFile={handleCreateFile}
             onSaveFile={handleSaveFile}
             onDeleteFile={handleDeleteFile}
@@ -1451,6 +2472,10 @@ export default function App() {
             diagnostics={diagnostics}
             onRefreshDiagnostics={refreshDiagnostics}
             onRunSanityTest={runModelSanityTest}
+            onTestWebSearch={async (q) => {
+              const res = await performWebSearch(q, new AbortController().signal);
+              return {provider: res.provider, count: res.results.length, sample: res.answer || res.results[0]?.title || ''};
+            }}
             onClearModelCache={clearWebLLMBrowserCache}
             activeModelId={activeModelId}
             appIconUrl={APP_ICON_URL}

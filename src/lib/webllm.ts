@@ -4,7 +4,7 @@ import type {
   ModelCatalogItem,
   RuntimeDiagnostics,
 } from '../types';
-import type {LlmMessage} from './tools';
+import {isCorruptedLlmOutput, type LlmMessage} from './tools';
 
 export const WEBLLM_VERSION = '0.2.86';
 export const WEBLLM_LOCAL_FILENAME = `web-llm-${WEBLLM_VERSION}.js`;
@@ -53,7 +53,58 @@ let moduleSource = 'not loaded';
 let activeEngine: WebLLMEngine | null = null;
 let activeModelId: string | null = null;
 
-export const CURATED_MODELS: ModelCatalogItem[] = [
+const CURATED_FP32_MODELS: ModelCatalogItem[] = [
+  {
+    id: 'Qwen2.5-1.5B-Instruct-q4f32_1-MLC',
+    name: 'Qwen 2.5 1.5B Instruct (FP32 Safe)',
+    vramMB: 1880,
+    family: 'Qwen 2.5',
+    tier: 'balanced',
+    description: 'Android WebGPU FP32-safe build for coherent English, Kannada, and Devanagari output.',
+  },
+  {
+    id: 'Llama-3.2-1B-Instruct-q4f32_1-MLC',
+    name: 'Llama 3.2 1B Instruct (FP32 Safe)',
+    vramMB: 1129,
+    family: 'Llama 3.2',
+    tier: 'ultra-fast',
+    description: 'Compact FP32 mobile build tuned to avoid Adreno/Mali FP16 shader corruption.',
+  },
+  {
+    id: 'gemma-2-2b-it-q4f32_1-MLC',
+    name: 'Gemma 2 2B Instruct (FP32 Safe)',
+    vramMB: 2150,
+    family: 'Gemma 2',
+    tier: 'capable',
+    description: 'FP32 Indic-capable tokenizer for crisp Kannada (ಕನ್ನಡ) and Devanagari (देवनागरी).',
+  },
+  {
+    id: 'Qwen2.5-3B-Instruct-q4f32_1-MLC',
+    name: 'Qwen 2.5 3B Instruct (FP32 Safe)',
+    vramMB: 2820,
+    family: 'Qwen 2.5',
+    tier: 'capable',
+    description: 'High-reasoning FP32 build for flagship mobile devices and desktops.',
+  },
+  {
+    id: 'Llama-3.2-3B-Instruct-q4f32_1-MLC',
+    name: 'Llama 3.2 3B Instruct (FP32 Safe)',
+    vramMB: 2560,
+    family: 'Llama 3.2',
+    tier: 'capable',
+    description: 'FP32 instruction-following build for structured synthesis.',
+  },
+  {
+    id: 'Qwen2.5-0.5B-Instruct-q4f32_1-MLC',
+    name: 'Qwen 2.5 0.5B Instruct (FP32 Safe)',
+    vramMB: 1060,
+    family: 'Qwen 2.5',
+    tier: 'ultra-fast',
+    description: 'Lightest FP32 build for constrained mobile RAM.',
+  },
+];
+
+const CURATED_FP16_MODELS: ModelCatalogItem[] = [
   {
     id: 'Qwen2.5-3B-Instruct-q4f16_1-MLC',
     name: 'Qwen 2.5 3B Instruct',
@@ -103,6 +154,8 @@ export const CURATED_MODELS: ModelCatalogItem[] = [
     description: 'Lightest model for constrained memory and quick offline responses.',
   },
 ];
+
+export const CURATED_MODELS: ModelCatalogItem[] = CURATED_FP32_MODELS;
 
 export function detectPlatform(): 'iOS' | 'Android' | 'Desktop' {
   const ua = navigator.userAgent || '';
@@ -157,14 +210,22 @@ export async function loadWebLLMRuntime(
   }
 }
 
+export function getCuratedModels(): ModelCatalogItem[] {
+  if (typeof navigator !== 'undefined' && detectPlatform() === 'Android') {
+    return CURATED_FP32_MODELS;
+  }
+  return [...CURATED_FP16_MODELS, ...CURATED_FP32_MODELS];
+}
+
 export function getFullModelCatalog(): ModelCatalogItem[] {
+  const baseCurated = getCuratedModels();
   const list = cachedModule?.prebuiltAppConfig?.model_list;
   if (!Array.isArray(list) || list.length === 0) {
-    return CURATED_MODELS;
+    return baseCurated;
   }
 
-  const curatedMap = new Map(CURATED_MODELS.map((m) => [m.id, m]));
-  const combined: ModelCatalogItem[] = [...CURATED_MODELS];
+  const curatedMap = new Map(baseCurated.map((m) => [m.id, m]));
+  const combined: ModelCatalogItem[] = [...baseCurated];
 
   for (const raw of list) {
     const id = raw.model_id;
@@ -184,6 +245,159 @@ export function getFullModelCatalog(): ModelCatalogItem[] {
   return combined;
 }
 
+let activeLoadSeq = 0;
+
+export type WebGpuReadinessStatus =
+  | 'ready'
+  | 'webgpu-unavailable'
+  | 'adapter-unavailable'
+  | 'adapter-error';
+
+export interface WebGpuReadinessResult {
+  status: WebGpuReadinessStatus;
+  adapterName?: string;
+  message: string;
+}
+
+export type ModelLoadStage =
+  | 'webgpu-check'
+  | 'adapter-request'
+  | 'runtime-load'
+  | 'model-download'
+  | 'engine-init'
+  | 'coherence-check';
+
+interface WebGpuAdapterLike {
+  info?: {vendor?: string; architecture?: string; description?: string};
+}
+
+interface NavigatorGpuLike {
+  gpu?: {
+    requestAdapter?: () => Promise<WebGpuAdapterLike | null>;
+  };
+}
+
+export async function checkWebGpuReadiness(
+  navOverride?: NavigatorGpuLike | null,
+): Promise<WebGpuReadinessResult> {
+  const nav =
+    navOverride !== undefined
+      ? navOverride
+      : typeof navigator !== 'undefined'
+        ? (navigator as unknown as NavigatorGpuLike)
+        : null;
+
+  if (!nav || !('gpu' in nav) || !nav.gpu || typeof nav.gpu.requestAdapter !== 'function') {
+    return {
+      status: 'webgpu-unavailable',
+      message:
+        '[WebGPU Unavailable] WebGPU API is not enabled in this browser. Enable WebGPU in Chrome/Safari or use a WebGPU-capable device.',
+    };
+  }
+
+  try {
+    const adapter = await nav.gpu.requestAdapter();
+    if (!adapter) {
+      return {
+        status: 'adapter-unavailable',
+        message:
+          '[GPU Adapter Unavailable] WebGPU is present, but no compatible GPU adapter could be acquired (the GPU may be blocklisted, busy, or lack WebGPU driver support).',
+      };
+    }
+    const parts = [
+      adapter.info?.vendor,
+      adapter.info?.architecture,
+      adapter.info?.description,
+    ].filter(Boolean);
+    return {
+      status: 'ready',
+      adapterName: parts.length > 0 ? parts.join(' · ') : 'WebGPU Adapter Ready',
+      message: 'WebGPU adapter ready.',
+    };
+  } catch (err) {
+    return {
+      status: 'adapter-error',
+      message: `[GPU Adapter Error] Failed to request WebGPU adapter: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function classifyModelLoadError(
+  err: unknown,
+  stage: ModelLoadStage,
+  modelId: string,
+): Error {
+  const raw = err instanceof Error ? err.message : String(err || 'Unknown model load error');
+  if (/^\[(WebGPU|GPU Adapter|Model Download|Model Cache|Engine Init|Coherence Check|Runtime)/i.test(raw)) {
+    return err instanceof Error ? err : new Error(raw);
+  }
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes('quota') ||
+    lower.includes('cache') ||
+    lower.includes('storage') ||
+    lower.includes('indexeddb') ||
+    lower.includes('idb') ||
+    lower.includes('opfs')
+  ) {
+    return new Error(
+      `[Model Cache/Storage] Could not cache ${modelId} (${raw}). Free device storage or clear cached models in Setup and retry.`,
+    );
+  }
+
+  if (
+    stage === 'model-download' ||
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('network') ||
+    lower.includes('err_internet') ||
+    lower.includes('http 4') ||
+    lower.includes('http 5') ||
+    lower.includes('404') ||
+    lower.includes('cors') ||
+    lower.includes('download')
+  ) {
+    return new Error(
+      `[Model Download] Failed to download ${modelId} (${raw}). Check your internet connection and retry.`,
+    );
+  }
+
+  if (
+    lower.includes('adapter') ||
+    lower.includes('webgpu') ||
+    lower.includes('device lost') ||
+    lower.includes('out of memory') ||
+    lower.includes('oom') ||
+    lower.includes('shader') ||
+    lower.includes('buffer') ||
+    lower.includes('vulkan')
+  ) {
+    return new Error(
+      `[WebGPU Init] GPU initialization or memory allocation failed for ${modelId} (${raw}). Try a smaller *-q4f32_1-MLC model.`,
+    );
+  }
+
+  const stageLabel =
+    stage === 'runtime-load'
+      ? 'Runtime Load'
+      : stage === 'coherence-check'
+        ? 'Coherence Check'
+        : 'Engine Init';
+  return new Error(`[${stageLabel}] Failed to initialize ${modelId}: ${raw}`);
+}
+
+export function setWebLLMModuleForTest(mod: WebLLMModule | null, source = 'test-mock'): void {
+  cachedModule = mod;
+  moduleSource = mod ? source : 'not loaded';
+}
+
+export async function resetWebLLMStateForTest(): Promise<void> {
+  await unloadModel();
+  cachedModule = null;
+  moduleSource = 'not loaded';
+}
+
 export function getActiveEngine(): WebLLMEngine | null {
   return activeEngine;
 }
@@ -193,10 +407,11 @@ export function getActiveModelId(): string | null {
 }
 
 export async function unloadModel(): Promise<void> {
-  if (!activeEngine) return;
+  activeLoadSeq++;
   const eng = activeEngine;
   activeEngine = null;
   activeModelId = null;
+  if (!eng) return;
   try {
     await eng.unload?.();
   } catch {
@@ -212,44 +427,156 @@ export function interruptModelGeneration(): void {
   }
 }
 
+async function verifyEngineCoherence(engine: WebLLMEngine): Promise<{ok: boolean; sample: string}> {
+  try {
+    const res = (await engine.chat.completions.create({
+      messages: [{role: 'user', content: 'What is 2 + 2? Reply with the number 4.'}],
+      temperature: 0,
+      top_p: 1,
+      max_tokens: 24,
+      stream: false,
+    })) as {choices?: Array<{message?: {content?: string}}>};
+    const out = String(res?.choices?.[0]?.message?.content || '').trim();
+    if (!out || isCorruptedLlmOutput(out)) {
+      return {ok: false, sample: out};
+    }
+    const coherent = /\b4\b|\bfour\b/i.test(out) || /[a-zA-Z]{2,}/.test(out);
+    return {ok: coherent, sample: out};
+  } catch {
+    return {ok: false, sample: ''};
+  }
+}
+
+async function safeUnloadEngine(engine: WebLLMEngine | null): Promise<void> {
+  if (!engine) return;
+  try {
+    await engine.unload?.();
+  } catch {
+    // Ignore cleanup errors on already-failed engine
+  }
+}
+
 export async function loadModelById(
   modelId: string,
   contextLimit: number,
   onProgress: (progress: number, text: string) => void,
   workspaceRoot?: FileSystemDirectoryHandle | null,
-): Promise<void> {
-  if (!('gpu' in navigator)) {
-    throw new Error(
-      'WebGPU is not enabled in this browser. Enable WebGPU in Safari/Chrome flags or use a WebGPU-capable device.',
-    );
+  navOverride?: NavigatorGpuLike | null,
+): Promise<string> {
+  let stage: ModelLoadStage = 'webgpu-check';
+  onProgress(0.01, 'Checking WebGPU & GPU adapter…');
+
+  const readiness = await checkWebGpuReadiness(navOverride);
+  if (readiness.status !== 'ready') {
+    throw new Error(readiness.message);
   }
 
+  stage = 'runtime-load';
   const {module} = await loadWebLLMRuntime(workspaceRoot);
   if (!module) {
     throw new Error(
-      `WebLLM runtime unavailable. Connect to the Internet once or place ${WEBLLM_LOCAL_FILENAME} inside workspace libs/.`,
+      `[Runtime Load] WebLLM runtime unavailable. Connect to the Internet once or place ${WEBLLM_LOCAL_FILENAME} inside workspace libs/.`,
     );
   }
 
+  // Always unload any previous model cleanly and stamp a fresh load generation token
   await unloadModel();
-  onProgress(0.02, `Initializing ${modelId}…`);
+  const loadSeq = ++activeLoadSeq;
 
-  const chatOpts = contextLimit >= 512 ? {context_window_size: contextLimit} : undefined;
-  const engine = await module.CreateMLCEngine(
-    modelId,
-    {
-      initProgressCallback: (report) => {
-        const pct = typeof report?.progress === 'number' ? report.progress : 0;
-        const text = String(report?.text || 'Loading model shards…');
-        onProgress(pct, text);
+  const safeCtx =
+    typeof navigator !== 'undefined' && detectPlatform() === 'Android'
+      ? Math.min(contextLimit || 2048, 2048)
+      : contextLimit;
+  const chatOpts = safeCtx >= 512 ? {context_window_size: safeCtx} : undefined;
+
+  let engine: WebLLMEngine | null = null;
+  let resolvedId = modelId;
+
+  const initOne = async (targetId: string, labelPrefix: string) => {
+    stage = 'engine-init';
+    onProgress(0.03, `${labelPrefix}${targetId}…`);
+    return module.CreateMLCEngine(
+      targetId,
+      {
+        initProgressCallback: (report) => {
+          if (loadSeq !== activeLoadSeq) return;
+          const pct = typeof report?.progress === 'number' ? report.progress : 0;
+          const text = String(report?.text || 'Loading model shards…');
+          if (/fetch|download|shard|param|weight/i.test(text)) {
+            stage = 'model-download';
+          } else if (/compil|shader|gpu|finish|init/i.test(text)) {
+            stage = 'engine-init';
+          }
+          onProgress(pct, text);
+        },
       },
-    },
-    chatOpts,
-  );
+      chatOpts,
+    );
+  };
 
-  activeEngine = engine;
-  activeModelId = modelId;
-  onProgress(1, 'Local model ready on WebGPU.');
+  try {
+    engine = await initOne(resolvedId, 'Initializing ');
+
+    if (loadSeq !== activeLoadSeq) {
+      await safeUnloadEngine(engine);
+      engine = null;
+      throw new Error(`[Engine Init] Load of ${resolvedId} was superseded by a newer model action.`);
+    }
+
+    stage = 'coherence-check';
+    onProgress(0.96, 'Verifying WebGPU shader coherence…');
+    let check = await verifyEngineCoherence(engine);
+
+    if (!check.ok && /-q4f16_1-MLC$/i.test(resolvedId)) {
+      const fp32Id = resolvedId.replace(/-q4f16_1-MLC$/i, '-q4f32_1-MLC');
+      const prebuiltIds = new Set(
+        (cachedModule?.prebuiltAppConfig?.model_list || []).map((m) => m.model_id).filter(Boolean),
+      );
+      await safeUnloadEngine(engine);
+      engine = null;
+      if (prebuiltIds.size === 0 || prebuiltIds.has(fp32Id)) {
+        resolvedId = fp32Id;
+        engine = await initOne(
+          resolvedId,
+          'FP16 shaders unstable on this GPU — switching to FP32 safe ',
+        );
+        if (loadSeq !== activeLoadSeq) {
+          await safeUnloadEngine(engine);
+          engine = null;
+          throw new Error(`[Engine Init] Load of ${resolvedId} was superseded by a newer model action.`);
+        }
+        stage = 'coherence-check';
+        onProgress(0.97, 'Verifying FP32 model coherence…');
+        check = await verifyEngineCoherence(engine);
+      }
+    }
+
+    if (!check.ok) {
+      await safeUnloadEngine(engine);
+      engine = null;
+      throw new Error(
+        `[Coherence Check] This device's WebGPU driver produced corrupted output for ${resolvedId}. Try a smaller *-q4f32_1-MLC model or use Web Search mode.`,
+      );
+    }
+
+    if (loadSeq !== activeLoadSeq) {
+      await safeUnloadEngine(engine);
+      engine = null;
+      throw new Error(`[Engine Init] Load of ${resolvedId} was cancelled before activation.`);
+    }
+
+    activeEngine = engine;
+    activeModelId = resolvedId;
+    onProgress(1, 'Local model ready on WebGPU (verified).');
+    return resolvedId;
+  } catch (err) {
+    await safeUnloadEngine(engine);
+    if (loadSeq === activeLoadSeq) {
+      activeEngine = null;
+      activeModelId = null;
+    }
+    throw classifyModelLoadError(err, stage, resolvedId);
+  }
 }
 
 export async function streamLocalCompletion(params: {
@@ -318,6 +645,11 @@ export async function runModelSanityTest(): Promise<{
       name: 'Coherent English reasoning',
       prompt: 'In one clear sentence, explain why local on-device AI protects user privacy.',
       check: (out: string) => out.trim().length >= 25 && /[a-zA-Z]{4,}/.test(out),
+    },
+    {
+      name: 'Indic script handling (Kannada / Devanagari)',
+      prompt: 'Write a short greeting in Kannada (ಕನ್ನಡ) or Hindi (देवनागरी) using native Unicode script.',
+      check: (out: string) => /[\u0C80-\u0CFF\u0900-\u097F]/.test(out),
     },
   ];
 
@@ -403,23 +735,16 @@ export async function clearWebLLMBrowserCache(): Promise<number> {
 
 export async function collectRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {
   const platform = detectPlatform();
-  const webGpuAvailable = 'gpu' in navigator;
-  let gpuAdapter = webGpuAvailable ? 'Available' : 'Unavailable';
-
-  if (webGpuAvailable) {
-    try {
-      const gpu = (navigator as unknown as {gpu: {requestAdapter: () => Promise<{info?: {vendor?: string; architecture?: string; description?: string}} | null>}}).gpu;
-      const adapter = await gpu.requestAdapter();
-      if (adapter?.info) {
-        const parts = [adapter.info.vendor, adapter.info.architecture, adapter.info.description].filter(Boolean);
-        gpuAdapter = parts.length ? parts.join(' · ') : 'WebGPU Adapter Ready';
-      } else if (!adapter) {
-        gpuAdapter = 'No compatible GPU adapter found';
-      }
-    } catch {
-      gpuAdapter = 'WebGPU present (adapter info restricted)';
-    }
-  }
+  const readiness = await checkWebGpuReadiness();
+  const webGpuAvailable = readiness.status === 'ready';
+  const gpuAdapter =
+    readiness.status === 'ready'
+      ? readiness.adapterName || 'WebGPU Adapter Ready'
+      : readiness.status === 'webgpu-unavailable'
+        ? 'WebGPU API unavailable'
+        : readiness.status === 'adapter-unavailable'
+          ? 'No compatible GPU adapter found'
+          : 'WebGPU adapter acquisition failed';
 
   let storageUsedMB: number | null = null;
   let storageQuotaMB: number | null = null;
@@ -434,14 +759,32 @@ export async function collectRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {
   }
 
   let webSearchProvider = 'public-web';
-  try {
-    const r = await fetch('/api/health');
-    if (r.ok) {
-      const data = (await r.json()) as {webSearchProvider?: string};
-      if (data.webSearchProvider) webSearchProvider = data.webSearchProvider;
+  let availablePortals: string[] = ['public-web'];
+  const isNativeHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'kitta.local' ||
+      Boolean(
+        (window as Window & {KittaAndroid?: {isNativeApp?: () => boolean}}).KittaAndroid?.isNativeApp?.(),
+      ));
+  if (!isNativeHost) {
+    try {
+      const r = await fetch('/api/health');
+      const ct = r.headers.get('content-type') || '';
+      if (r.ok && ct.includes('application/json')) {
+        const data = (await r.json()) as {
+          webSearchProvider?: string;
+          availablePortals?: string[];
+        };
+        if (data.webSearchProvider) webSearchProvider = data.webSearchProvider;
+        if (Array.isArray(data.availablePortals) && data.availablePortals.length > 0) {
+          availablePortals = data.availablePortals;
+        }
+      }
+    } catch {
+      webSearchProvider = navigator.onLine ? 'public-web' : 'offline';
     }
-  } catch {
-    webSearchProvider = 'offline';
+  } else {
+    webSearchProvider = navigator.onLine ? 'public-web (direct)' : 'offline';
   }
 
   const serviceWorkerReady = Boolean('serviceWorker' in navigator && navigator.serviceWorker.controller);
@@ -457,5 +800,6 @@ export async function collectRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {
     storageUsedMB,
     storageQuotaMB,
     webSearchProvider,
+    availablePortals,
   };
 }

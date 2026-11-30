@@ -1,7 +1,11 @@
-import React, {useMemo, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
+  ArrowLeft,
+  ChevronRight,
   FileCode2,
+  Folder,
   FolderOpen,
+  Loader2,
   Plus,
   Save,
   Search,
@@ -10,20 +14,27 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type {WorkspaceFile} from '../types';
+import type {WorkspaceFile, WorkspaceSubfolder} from '../types';
 import {MarkdownMessage} from './MarkdownMessage';
 
 interface FilesViewProps {
   files: WorkspaceFile[];
+  subfolders?: WorkspaceSubfolder[];
+  canNavigateUp?: boolean;
   workspaceMode: 'vault' | 'fs-handle';
   workspaceName: string;
   folderPickerSupported: boolean;
   workspaceNotice?: string;
+  isConnectingFolder?: boolean;
   activeModelId: string | null;
   isGenerating: boolean;
   projectAnswer: string;
   onConnectFolder: () => Promise<void>;
+  onOpenSubfolder?: (sub: WorkspaceSubfolder) => Promise<void>;
+  onNavigateUp?: () => Promise<void>;
+  onDisconnectFolder?: () => Promise<void>;
   onImportFiles: (fileList: FileList) => Promise<void>;
+  onReadFile?: (path: string) => Promise<string>;
   onCreateFile: (path: string, content: string) => Promise<void>;
   onSaveFile: (path: string, content: string) => Promise<void>;
   onDeleteFile: (path: string) => Promise<void>;
@@ -33,15 +44,22 @@ interface FilesViewProps {
 
 export const FilesView: React.FC<FilesViewProps> = ({
   files,
+  subfolders = [],
+  canNavigateUp = false,
   workspaceMode,
   workspaceName,
   folderPickerSupported,
   workspaceNotice,
+  isConnectingFolder = false,
   activeModelId,
   isGenerating,
   projectAnswer,
   onConnectFolder,
+  onOpenSubfolder,
+  onNavigateUp,
+  onDisconnectFolder,
   onImportFiles,
+  onReadFile,
   onCreateFile,
   onSaveFile,
   onDeleteFile,
@@ -50,6 +68,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
 }) => {
   const [selectedPath, setSelectedPath] = useState<string>(files[0]?.path || '');
   const [draftContent, setDraftContent] = useState<string>(files[0]?.content || '');
+  const [loadingFilePath, setLoadingFilePath] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saveNotice, setSaveNotice] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
@@ -65,6 +84,38 @@ export const FilesView: React.FC<FilesViewProps> = ({
     [files, selectedPath],
   );
 
+  // Reset search filter when switching workspaces/folders
+  useEffect(() => {
+    setSearchTerm('');
+    setSaveNotice('');
+    setDirty(false);
+  }, [workspaceName, workspaceMode]);
+
+  // Keep selected file synced whenever folder contents change or finish lazy-loading
+  useEffect(() => {
+    if (files.length === 0) {
+      if (selectedPath !== '') {
+        setSelectedPath('');
+        setDraftContent('');
+        setDirty(false);
+      }
+      return;
+    }
+
+    const match = files.find((f) => f.path === selectedPath);
+    if (!match) {
+      const first = files[0];
+      setSelectedPath(first.path);
+      setDraftContent(first.content);
+      setDirty(false);
+      return;
+    }
+
+    if (!dirty && !match.needsRead && match.content !== draftContent) {
+      setDraftContent(match.content);
+    }
+  }, [files, selectedPath, dirty, draftContent]);
+
   const filteredFiles = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     if (!q) return files;
@@ -73,12 +124,28 @@ export const FilesView: React.FC<FilesViewProps> = ({
     );
   }, [files, searchTerm]);
 
-  const handleSelectFile = (file: WorkspaceFile) => {
+  const filteredSubfolders = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return subfolders;
+    return subfolders.filter((s) => s.name.toLowerCase().includes(q));
+  }, [subfolders, searchTerm]);
+
+  const handleSelectFile = async (file: WorkspaceFile) => {
     setSelectedPath(file.path);
     setDraftContent(file.content);
     setDirty(false);
     setSaveNotice('');
     setMobilePane('editor');
+
+    if (file.needsRead && onReadFile) {
+      setLoadingFilePath(file.path);
+      try {
+        const loaded = await onReadFile(file.path);
+        setDraftContent(loaded);
+      } finally {
+        setLoadingFilePath((cur) => (cur === file.path ? null : cur));
+      }
+    }
   };
 
   const handleSave = async () => {
@@ -128,16 +195,32 @@ export const FilesView: React.FC<FilesViewProps> = ({
       {/* Header Bar */}
       <div className="px-4 lg:px-6 py-3 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/80 dark:bg-[#11141B]/80 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div className="min-w-0">
-          <h1 className="text-base font-bold text-slate-900 dark:text-white truncate">
-            {workspaceName}
-          </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+          <div className="flex items-center gap-2 min-w-0">
+            {workspaceMode === 'fs-handle' && canNavigateUp && onNavigateUp && (
+              <button
+                type="button"
+                onClick={() => void onNavigateUp()}
+                aria-label="Up to parent folder"
+                className="inline-flex items-center gap-1 px-2 py-1 min-h-[30px] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#14171F] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Up</span>
+              </button>
+            )}
+            <h1 className="text-base font-bold text-slate-900 dark:text-white truncate">
+              {workspaceName}
+            </h1>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
             {workspaceMode === 'fs-handle' ? 'Device Folder' : 'Device Vault (iOS & Android)'} ·{' '}
             {files.length} {files.length === 1 ? 'file' : 'files'}
+            {subfolders.length > 0
+              ? ` · ${subfolders.length} ${subfolders.length === 1 ? 'folder' : 'folders'}`
+              : ''}
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <input
             ref={importInputRef}
             type="file"
@@ -162,11 +245,26 @@ export const FilesView: React.FC<FilesViewProps> = ({
           {folderPickerSupported && (
             <button
               type="button"
+              disabled={isConnectingFolder}
               onClick={() => void onConnectFolder()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl bg-teal-700 dark:bg-teal-600 text-white text-xs font-medium hover:opacity-90 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl bg-teal-700 dark:bg-teal-600 text-white text-xs font-medium hover:opacity-90 disabled:opacity-60 whitespace-nowrap"
             >
-              <FolderOpen className="w-3.5 h-3.5" />
-              <span>Connect folder</span>
+              {isConnectingFolder ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <FolderOpen className="w-3.5 h-3.5" />
+              )}
+              <span>{isConnectingFolder ? 'Connecting…' : 'Connect folder'}</span>
+            </button>
+          )}
+
+          {workspaceMode === 'fs-handle' && onDisconnectFolder && (
+            <button
+              type="button"
+              onClick={() => void onDisconnectFolder()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#14171F] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <span>Vault</span>
             </button>
           )}
         </div>
@@ -253,6 +351,35 @@ export const FilesView: React.FC<FilesViewProps> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto p-2 space-y-1">
+            {filteredSubfolders.length > 0 && onOpenSubfolder && (
+              <div className="mb-2 space-y-1">
+                <div className="px-2 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Subfolders ({filteredSubfolders.length})
+                </div>
+                {filteredSubfolders.map((sub) => (
+                  <button
+                    key={sub.docId}
+                    type="button"
+                    disabled={isConnectingFolder}
+                    onClick={() => void onOpenSubfolder(sub)}
+                    className="w-full flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors min-h-[40px]"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                      <span className="text-xs font-medium truncate">{sub.name}</span>
+                    </span>
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {filteredSubfolders.length > 0 && filteredFiles.length > 0 && (
+              <div className="px-2 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Files ({filteredFiles.length})
+              </div>
+            )}
+
             {filteredFiles.map((file) => {
               const isSelected = file.path === selectedPath;
               return (
@@ -266,7 +393,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 >
                   <button
                     type="button"
-                    onClick={() => handleSelectFile(file)}
+                    onClick={() => void handleSelectFile(file)}
                     className="flex-1 flex items-center gap-2.5 text-left min-w-0 min-h-[32px]"
                   >
                     <FileCode2 className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
@@ -274,6 +401,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                       <div className="text-xs font-medium truncate">{file.path}</div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                         {Math.max(1, Math.round(file.size / 1024))} KB
+                        {file.readOnly ? ' · preview only' : ''}
                       </div>
                     </div>
                   </button>
@@ -291,9 +419,11 @@ export const FilesView: React.FC<FilesViewProps> = ({
               );
             })}
 
-            {filteredFiles.length === 0 && (
+            {filteredFiles.length === 0 && filteredSubfolders.length === 0 && (
               <p className="p-4 text-xs text-slate-500 dark:text-slate-400 text-center">
-                No matching files.
+                {files.length === 0 && subfolders.length === 0
+                  ? 'No direct files in this folder.'
+                  : 'No matching files or folders.'}
               </p>
             )}
           </div>
@@ -317,7 +447,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
               )}
               <button
                 type="button"
-                disabled={!selectedFile || !dirty}
+                disabled={!selectedFile || !dirty || selectedFile.readOnly}
                 onClick={() => void handleSave()}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg bg-slate-900 dark:bg-teal-600 text-white text-xs font-medium disabled:opacity-40"
               >
@@ -328,15 +458,24 @@ export const FilesView: React.FC<FilesViewProps> = ({
           </div>
 
           {selectedFile ? (
-            <textarea
-              value={draftContent}
-              onChange={(e) => {
-                setDraftContent(e.target.value);
-                setDirty(true);
-              }}
-              spellCheck={false}
-              className="flex-1 w-full p-4 bg-transparent font-mono text-xs sm:text-[13px] leading-relaxed text-slate-800 dark:text-slate-200 resize-none focus:outline-none"
-            />
+            loadingFilePath === selectedFile.path ? (
+              <div className="flex-1 flex items-center justify-center gap-2 p-6 text-xs text-slate-500 dark:text-slate-400">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Reading {selectedFile.name}…</span>
+              </div>
+            ) : (
+              <textarea
+                value={draftContent}
+                readOnly={Boolean(selectedFile.readOnly)}
+                onChange={(e) => {
+                  if (selectedFile.readOnly) return;
+                  setDraftContent(e.target.value);
+                  setDirty(true);
+                }}
+                spellCheck={false}
+                className="flex-1 w-full p-4 bg-transparent font-mono text-xs sm:text-[13px] leading-relaxed text-slate-800 dark:text-slate-200 resize-none focus:outline-none"
+              />
+            )
           ) : (
             <div className="flex-1 flex items-center justify-center p-6 text-sm text-slate-500 dark:text-slate-400">
               Select or create a file to inspect and edit.
