@@ -4,10 +4,29 @@ import {liteParseFile} from './liteparse';
 export const SUPPORTED_TEXT_EXT =
   /\.(txt|md|markdown|log|json|ya?ml|xml|html?|svg|css|scss|js|mjs|jsx|ts|tsx|py|java|kt|kts|swift|c|h|cpp|hpp|cs|rs|go|rb|php|sh|bash|bat|ps1|sql|csv|tsv|ini|toml|conf|cfg|env|gradle|properties|rtf|tex|rst|dart|lua|r|vue|svelte|scala|pl)$/i;
 
-export const MAX_FILE_BYTES = 12 * 1024 * 1024; // 12 MB per file
+export const MAX_FILE_BYTES = 16 * 1024 * 1024; // 16 MB per file
 
 export function isSupportedKnowledgeFile(name: string): boolean {
-  return SUPPORTED_TEXT_EXT.test(name) || /\.(pdf|docx|xlsx)$/i.test(name);
+  return SUPPORTED_TEXT_EXT.test(name) || /\.(pdf|docx|xlsx|pptx)$/i.test(name);
+}
+
+// Indic combining marks (Kannada, Devanagari, ZWJ/ZWNJ) and virama characters that must never be split from their base cluster
+const INDIC_COMBINING_OR_JOINER =
+  /[\u0900-\u0903\u093A-\u094F\u0951-\u0957\u0962-\u0963\u0C80-\u0C83\u0CBC\u0CBE-\u0CCD\u0CD5-\u0CD6\u0CE2-\u0CE3\u200C\u200D]/;
+const INDIC_VIRAMA = /[\u094D\u0CCD]/;
+
+function adjustIndicSafeBoundary(text: string, idx: number, minIdx: number): number {
+  let pos = idx;
+  // Walk backward if the next character is a combining mark/matra/virama/joiner,
+  // or if the previous character is a virama (halant) linking into a conjunct consonant.
+  while (
+    pos > minIdx &&
+    pos < text.length &&
+    (INDIC_COMBINING_OR_JOINER.test(text[pos]) || INDIC_VIRAMA.test(text[pos - 1]))
+  ) {
+    pos--;
+  }
+  return pos;
 }
 
 export function splitIntoChunks(text: string, maxChars = 1600, overlap = 220): string[] {
@@ -26,11 +45,26 @@ export function splitIntoChunks(text: string, maxChars = 1600, overlap = 220): s
       if (paraBreak > start + maxChars * 0.55) end = paraBreak;
       else if (lineBreak > start + maxChars * 0.65) end = lineBreak;
       else if (spaceBreak > start + maxChars * 0.75) end = spaceBreak;
+      else {
+        const safeEnd = adjustIndicSafeBoundary(clean, end, start + 1);
+        if (safeEnd > start) end = safeEnd;
+      }
     }
     const slice = clean.slice(start, end).trim();
     if (slice) chunks.push(slice);
     if (end >= clean.length) break;
-    start = Math.max(end - overlap, start + 1);
+    let nextStart = Math.max(end - overlap, start + 1);
+    if (nextStart < clean.length) {
+      // Also advance nextStart past any orphaned Indic combining marks or virama conjunct tail
+      while (
+        nextStart < clean.length &&
+        (INDIC_COMBINING_OR_JOINER.test(clean[nextStart]) ||
+          (nextStart > 0 && INDIC_VIRAMA.test(clean[nextStart - 1])))
+      ) {
+        nextStart++;
+      }
+    }
+    start = nextStart > start ? nextStart : end;
   }
   return chunks;
 }
@@ -49,7 +83,7 @@ export function createChunksForDocument(sourcePath: string, text: string): Knowl
 
 export async function extractTextFromFile(file: File): Promise<string> {
   if (file.size > MAX_FILE_BYTES) {
-    throw new Error('Skipped (exceeds 12 MB limit)');
+    throw new Error('Skipped (exceeds 16 MB limit)');
   }
   if (!isSupportedKnowledgeFile(file.name)) {
     throw new Error('Unsupported file format.');
@@ -65,6 +99,79 @@ export async function extractTextFromFile(file: File): Promise<string> {
     }
   }
   return '';
+}
+
+export interface IndexedDocumentSummary {
+  source: string;
+  chunkCount: number;
+}
+
+export function getIndexedDocumentSummary(chunks: KnowledgeChunk[]): IndexedDocumentSummary[] {
+  const counts = new Map<string, number>();
+  for (const chunk of chunks) {
+    if (!chunk?.source) continue;
+    counts.set(chunk.source, (counts.get(chunk.source) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([source, chunkCount]) => ({source, chunkCount}));
+}
+
+const INVENTORY_VERB_RX =
+  /\b(list|show|display|what|which|count|how many|enumerate|tell me|give me|view|see|check|all)\b/i;
+const INVENTORY_TARGET_RX =
+  /\b(knowledge\s*base|knowledge\s*index|local\s*index|indexed\s*(files?|documents?|items?|sources?|docs?)|kb\b|local\s*knowledge)\b/i;
+const INVENTORY_ITEM_NOUN_RX =
+  /\b(files?|documents?|docs?|items?|sources?|entries|contents?|inventory|records?)\b/i;
+
+/**
+ * Deterministically answers queries asking to list/count/show the documents currently
+ * indexed in the local Knowledge Base in 0 ms (zero LLM hallucination).
+ */
+export function answerKnowledgeInventoryQuestion(
+  query: string,
+  chunks: KnowledgeChunk[],
+  options?: {docsEnabled?: boolean; indexError?: string | null},
+): string | null {
+  const q = String(query || '').normalize('NFC').trim();
+  if (!q) return null;
+
+  const matchesEnglish =
+    INVENTORY_TARGET_RX.test(q) &&
+    (INVENTORY_VERB_RX.test(q) || INVENTORY_ITEM_NOUN_RX.test(q));
+  const matchesIndic =
+    /(ಜ್ಞಾನ\s*ಕೋಶ|ದಾಖಲೆಗಳ\s*ಪಟ್ಟಿ|ज्ञान\s*कोश|दस्तावेज़ों\s*की\s*सूची)/.test(q);
+
+  if (!matchesEnglish && !matchesIndic) return null;
+
+  if (options?.indexError) {
+    return `Unable to list the Knowledge Base right now: ${options.indexError}`;
+  }
+
+  const summary = getIndexedDocumentSummary(chunks);
+  if (summary.length === 0) {
+    return (
+      '### Local Knowledge Base Inventory\n\n' +
+      'Your local Knowledge Base is currently **empty** (0 indexed documents, 0 chunks).\n\n' +
+      'Open the **Knowledge** tab to add files or index a folder with LiteParse, then toggle **Knowledge** ON in Chat.'
+    );
+  }
+
+  const lines = summary.map(
+    (doc, idx) =>
+      `${idx + 1}. \`${doc.source}\` — ${doc.chunkCount} ${doc.chunkCount === 1 ? 'chunk' : 'chunks'}`,
+  );
+  const toggleNote =
+    options?.docsEnabled === false
+      ? '\n\n_Note: **Knowledge** retrieval is currently toggled **OFF** in Chat. Enable it to ground normal questions in these documents._'
+      : '';
+
+  return (
+    `### Local Knowledge Base Inventory\n\n` +
+    `Found **${summary.length}** indexed ${summary.length === 1 ? 'document' : 'documents'} (**${chunks.length}** total chunks):\n\n` +
+    lines.join('\n') +
+    toggleNote
+  );
 }
 
 const STOPWORDS = new Set([
@@ -158,7 +265,10 @@ export function searchKnowledgeIndex(
   return scored.sort((a, bHit) => bHit.score - a.score).slice(0, limit);
 }
 
-export function formatKnowledgeEvidence(hits: KnowledgeHit[]): {
+export function formatKnowledgeEvidence(
+  hits: KnowledgeHit[],
+  allChunks?: KnowledgeChunk[],
+): {
   context: string;
   refs: Array<{label: string; source: string}>;
 } {
@@ -166,8 +276,21 @@ export function formatKnowledgeEvidence(hits: KnowledgeHit[]): {
     label: `K${i + 1}`,
     source: h.source,
   }));
-  const context = hits
+
+  const uniqueSources = allChunks && allChunks.length > 0
+    ? getIndexedDocumentSummary(allChunks).map((d) => d.source)
+    : [...new Set(hits.map((h) => h.source))];
+  const manifestLine =
+    uniqueSources.length > 0
+      ? `[Indexed Knowledge Documents: ${uniqueSources.slice(0, 40).join(', ')}${
+          uniqueSources.length > 40 ? `, +${uniqueSources.length - 40} more` : ''
+        }]`
+      : '';
+
+  const hitBlocks = hits
     .map((h, i) => `[K${i + 1}] Source: ${h.source}\n${h.text.slice(0, 950)}`)
     .join('\n\n');
+
+  const context = [manifestLine, hitBlocks].filter(Boolean).join('\n\n');
   return {context, refs};
 }

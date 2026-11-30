@@ -20,6 +20,7 @@ import {
   useOnlineStatus,
 } from './hooks/usePWAInstall';
 import {
+  answerKnowledgeInventoryQuestion,
   createChunksForDocument,
   extractTextFromFile,
   formatKnowledgeEvidence,
@@ -50,16 +51,20 @@ import {
   answerLocalTimeQuestion,
   answerSimpleMathQuestion,
   buildContextMessages,
+  deduplicateWebSources,
   enrichMarketFollowUpQuery,
   extractMarketEntity,
   fitEvidencePrompt,
   isCorruptedLlmOutput,
+  isEnglishQuery,
   looksLikeMarketQuery,
   parseChatCommand,
 } from './lib/tools';
 import {
+  clearModelCacheById,
   clearWebLLMBrowserCache,
   collectRuntimeDiagnostics,
+  discoverLocalWorkspaceModels,
   getActiveEngine,
   getActiveModelId,
   getFullModelCatalog,
@@ -67,8 +72,8 @@ import {
   loadModelById,
   loadWebLLMRuntime,
   runModelSanityTest,
-  scanLocalWorkspaceModels,
   streamLocalCompletion,
+  subscribeWebGpuDeviceLost,
   unloadModel,
 } from './lib/webllm';
 import type {
@@ -84,6 +89,7 @@ import type {
   WebSearchSettings,
   WebSource,
   WorkspaceFile,
+  WorkspaceModelsDiscovery,
   WorkspaceSubfolder,
 } from './types';
 
@@ -123,13 +129,18 @@ interface NativeFolderPayload {
   depthLimitReached?: boolean;
   payloadLimitReached?: boolean;
   maxFilesLimit?: number;
+  batchId?: string;
+  batchIndex?: number;
+  totalBatches?: number;
+  isFinal?: boolean;
+  totalFilesInScan?: number;
   disconnected?: boolean;
   cancelled?: boolean;
   error?: string;
 }
 
 const MAX_BROWSER_FILES_SCAN = 200;
-const MAX_BROWSER_KNOWLEDGE_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_BROWSER_KNOWLEDGE_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_BROWSER_ENTRIES_INSPECT = 5000;
 
 function decodeBase64ToFile(base64: string, name: string): File {
@@ -189,7 +200,13 @@ export default function App() {
   const isLoadingModelRef = useRef(false);
   const [loadProgress, setLoadProgress] = useState(0);
   const [loadStatusText, setLoadStatusText] = useState('');
+  const [deviceLostNotice, setDeviceLostNotice] = useState('');
   const [localPackages, setLocalPackages] = useState<LocalModelPackage[]>([]);
+  const [workspaceModelsDiscovery, setWorkspaceModelsDiscovery] =
+    useState<WorkspaceModelsDiscovery>({
+      status: 'disconnected',
+      packages: [],
+    });
 
   // Workspace & Files state
   const [workspaceRoot, setWorkspaceRoot] = useState<FileSystemDirectoryHandle | null>(null);
@@ -218,6 +235,13 @@ export default function App() {
     status: 'idle',
   });
   const indexCancelRef = useRef(false);
+  const knowledgeBatchStateRef = useRef<{
+    batchId: string;
+    processed: number;
+    indexed: number;
+    failed: number;
+    errors: string[];
+  } | null>(null);
 
   const persistKnowledgeChunks = useCallback(async (nextChunks: KnowledgeChunk[]) => {
     await saveKnowledgeChunks(nextChunks);
@@ -242,6 +266,18 @@ export default function App() {
   const refreshDiagnostics = useCallback(async () => {
     const diag = await collectRuntimeDiagnostics();
     setDiagnostics(diag);
+  }, []);
+
+  // Recover cleanly if WebGPU loses the GPU device (e.g., thermal reset or driver recovery)
+  useEffect(() => {
+    return subscribeWebGpuDeviceLost((reason) => {
+      setActiveModelId(null);
+      setLoadingModelId(null);
+      isLoadingModelRef.current = false;
+      setDeviceLostNotice(
+        `GPU context was lost (${reason}). The model was safely unloaded — tap Load model again to resume.`,
+      );
+    });
   }, []);
 
   // Initial bootstrap: load persisted sessions, vault files, knowledge chunks, and WebLLM catalog
@@ -368,8 +404,8 @@ export default function App() {
       signal: AbortSignal,
     ): Promise<{provider: string; answer: string; results: WebSource[]}> => {
       const isMarket = looksLikeMarketQuery(query);
-      const stripMarketWiki = (list: WebSource[]) =>
-        isMarket ? list.filter((s) => !/wikipedia\.org/i.test(s.url || '')) : list;
+      const sanitizeSources = (list: unknown) =>
+        deduplicateWebSources(list, {excludeWikipedia: isMarket, maxResults: 6});
 
       const customBase = (webSettings.proxyBaseUrl || '').trim().replace(/\/+$/, '');
       const validCustom = /^https?:\/\//i.test(customBase) ? customBase : '';
@@ -378,6 +414,8 @@ export default function App() {
         : isRunningInsideNativeApp()
           ? null
           : '/api/web-search';
+
+      let lastError: string | null = null;
 
       if (proxyEndpoint) {
         try {
@@ -399,18 +437,20 @@ export default function App() {
               answer?: string;
               results?: WebSource[];
             };
-            const cleanResults = stripMarketWiki(payload.results || []);
+            const cleanResults = sanitizeSources(payload.results);
             if (cleanResults.length > 0 || (payload.answer && !isMarket)) {
               return {
                 provider: payload.provider || 'proxy',
-                answer: payload.answer || '',
+                answer: String(payload.answer || '').trim(),
                 results: cleanResults,
               };
             }
+          } else {
+            lastError = `Search proxy returned HTTP ${res.status}`;
           }
         } catch (err) {
           if (err instanceof Error && err.name === 'AbortError') throw err;
-          // Fall through to native Android bridge or direct fallback
+          lastError = err instanceof Error ? err.message : String(err);
         }
       }
 
@@ -424,16 +464,18 @@ export default function App() {
             answer?: string;
             results?: WebSource[];
           };
-          const cleanResults = stripMarketWiki(parsed.results || []);
-          if (cleanResults.length > 0 || parsed.answer) {
+          const cleanResults = sanitizeSources(parsed.results);
+          const cleanAnswer = String(parsed.answer || '').trim();
+          if (cleanResults.length > 0 || cleanAnswer) {
             return {
               provider: parsed.provider || 'android-public-web',
-              answer: parsed.answer || '',
+              answer: cleanAnswer,
               results: cleanResults,
             };
           }
-        } catch {
-          // Fall through to direct browser fallback
+          lastError = 'Native web search returned no results for this query.';
+        } catch (err) {
+          lastError = `Native web search failed: ${err instanceof Error ? err.message : String(err)}`;
         }
       }
 
@@ -442,8 +484,10 @@ export default function App() {
         const entity = extractMarketEntity(query) || 'NSE India';
         return {
           provider: 'finance-links',
-          answer: `Live market quote for "${entity}" was unreachable from this browser session. Check live NSE/BSE prices directly using the market links below.`,
-          results: [
+          answer: `Live market quote for "${entity}" could not be fetched automatically${
+            lastError ? ` (${lastError})` : ''
+          }. Open the official market links below to check current NSE/BSE prices.`,
+          results: sanitizeSources([
             {
               title: `${entity} — NSE India Live Quote`,
               url: `https://www.nseindia.com/search?q=${encodeURIComponent(entity)}`,
@@ -459,7 +503,7 @@ export default function App() {
               url: `https://finance.yahoo.com/lookup?s=${encodeURIComponent(entity)}`,
               content: `Market quote and historical data on Yahoo Finance for ${entity}.`,
             },
-          ],
+          ]),
         };
       }
 
@@ -472,7 +516,7 @@ export default function App() {
         {signal},
       );
       if (!wikiRes.ok) {
-        throw new Error(`Web search failed (${wikiRes.status})`);
+        throw new Error(lastError || `Web search failed (HTTP ${wikiRes.status})`);
       }
       const wiki = (await wikiRes.json()) as {
         query?: {search?: Array<{title: string; snippet: string}>};
@@ -486,11 +530,17 @@ export default function App() {
           .replace(/\s+/g, ' ')
           .trim();
 
-      const results: WebSource[] = hits.map((h) => ({
-        title: `${h.title} — Wikipedia (${lang.toUpperCase()})`,
-        url: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(h.title.replace(/ /g, '_'))}`,
-        content: strip(h.snippet),
-      }));
+      const results = sanitizeSources(
+        hits.map((h) => ({
+          title: `${h.title} — Wikipedia (${lang.toUpperCase()})`,
+          url: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(h.title.replace(/ /g, '_'))}`,
+          content: strip(h.snippet),
+        })),
+      );
+
+      if (results.length === 0 && lastError) {
+        throw new Error(lastError);
+      }
 
       return {
         provider: 'public-web',
@@ -552,6 +602,25 @@ export default function App() {
           ]);
           return;
         }
+
+        const instantInventory = answerKnowledgeInventoryQuestion(cleanText, knowledgeChunks, {
+          docsEnabled,
+          indexError: indexing.status === 'error' ? indexing.errors[0] || indexing.label : null,
+        });
+        if (instantInventory) {
+          updateActiveSessionMessages((prev) => [
+            ...prev,
+            {
+              id: `a-${Date.now()}`,
+              role: 'assistant',
+              content: instantInventory,
+              createdAt: new Date().toISOString(),
+              mode: 'instant-tool',
+              latencyMs: Math.round(performance.now() - startTime),
+            },
+          ]);
+          return;
+        }
       }
 
       const controller = new AbortController();
@@ -569,9 +638,11 @@ export default function App() {
       let webSources: WebSource[] = [];
       let webContext = '';
       let webDirectAnswer = '';
+      let webSearchError = '';
       let knowledgeRefs: Array<{label: string; source: string}> = [];
       let knowledgeContext = '';
       let pendingAssistantId: string | null = null;
+      const expectedEnglish = isEnglishQuery(cleanText);
 
       try {
         // Stage 1: Gather local Knowledge Base evidence when enabled
@@ -579,9 +650,14 @@ export default function App() {
           setGenerationStage('Searching local Knowledge Base…');
           const hits = searchKnowledgeIndex(knowledgeChunks, cleanText, 5);
           if (hits.length > 0) {
-            const formatted = formatKnowledgeEvidence(hits);
+            const formatted = formatKnowledgeEvidence(hits, knowledgeChunks);
             knowledgeContext = formatted.context;
             knowledgeRefs = formatted.refs;
+          } else {
+            const manifestOnly = formatKnowledgeEvidence([], knowledgeChunks);
+            knowledgeContext =
+              `${manifestOnly.context}\n` +
+              'No excerpts in the local Knowledge Base matched this query. Do NOT invent document contents, fake filenames, or [K#] citations.';
           }
         }
 
@@ -603,6 +679,7 @@ export default function App() {
               .join('\n\n');
           } catch (webErr) {
             if (webErr instanceof Error && webErr.name === 'AbortError') throw webErr;
+            webSearchError = webErr instanceof Error ? webErr.message : String(webErr);
             if (!getActiveEngine() && forceMode === 'web') {
               throw webErr;
             }
@@ -614,7 +691,7 @@ export default function App() {
         // Fallback when no WebGPU model is loaded yet: still deliver high-value grounded output!
         if (!engine) {
           let fallbackText = '';
-          if (webContext || knowledgeContext) {
+          if (webContext || knowledgeRefs.length > 0) {
             const blocks: string[] = [];
             if (webDirectAnswer) {
               blocks.push(webDirectAnswer);
@@ -640,6 +717,10 @@ export default function App() {
               '_Load a local WebGPU model in the **Models** tab (e.g., Qwen 2.5 3B or Gemma 2 2B) to synthesize these sources into a full Deep Quality narrative offline._',
             );
             fallbackText = blocks.join('\n\n');
+          } else if (webSearchError) {
+            fallbackText =
+              `Live web search failed (${webSearchError}). No sources were fabricated.\n\n` +
+              'Check your internet connection or search portal configuration in **Setup**, or load a local WebGPU model in **Models** for offline answers.';
           } else {
             fallbackText =
               'No on-device WebGPU model is loaded yet.\n\n' +
@@ -680,8 +761,11 @@ export default function App() {
 
         // Build evidence-aware prompt
         let finalUserPrompt = cleanText;
+        const webErrorNote = webSearchError
+          ? `WEB SEARCH STATUS: Live web search failed (${webSearchError}). State clearly that live web data could not be retrieved right now and do NOT fabricate live prices, quotes, or [W#] citations.`
+          : '';
         const combinedEvidence = [
-          webContext ? `CURRENT WEB EVIDENCE (cite as [W1], [W2]):\n${webContext}` : '',
+          webContext ? `CURRENT WEB EVIDENCE (cite as [W1], [W2]):\n${webContext}` : webErrorNote,
           knowledgeContext ? `LOCAL KNOWLEDGE EVIDENCE (cite as [K1], [K2]):\n${knowledgeContext}` : '',
         ]
           .filter(Boolean)
@@ -692,7 +776,7 @@ export default function App() {
             question: cleanText,
             evidence: combinedEvidence,
             header:
-              'Use the evidence below carefully. Cite [W#] or [K#] for factual claims and clearly note any gaps.\n\n',
+              'Use the evidence below carefully. Reply strictly in the same language as the user question. Cite [W#] or [K#] only for factual claims supported below and clearly note any gaps.\n\n',
             systemPrompt,
             memoryNotes,
             genSettings,
@@ -721,7 +805,7 @@ export default function App() {
           genSettings,
           signal: controller.signal,
           onDelta: (partial) => {
-            if (!corruptedDetected && isCorruptedLlmOutput(partial)) {
+            if (!corruptedDetected && isCorruptedLlmOutput(partial, {expectedEnglish})) {
               corruptedDetected = true;
               controller.abort();
               interruptModelGeneration();
@@ -735,7 +819,7 @@ export default function App() {
           },
         });
 
-        if (corruptedDetected || isCorruptedLlmOutput(draft)) {
+        if (corruptedDetected || isCorruptedLlmOutput(draft, {expectedEnglish})) {
           await unloadModel();
           setActiveModelId(null);
 
@@ -758,7 +842,7 @@ export default function App() {
             blocks.push('### Matching Local Knowledge\n' + knowledgeContext.slice(0, 1400));
           }
           blocks.push(
-            '_The loaded WebGPU model produced unstable tokens on this GPU and was automatically unloaded. Switch to an **FP32 Safe (`*-q4f32_1-MLC`)** model in **Models** for clean on-device synthesis._',
+            '_The loaded WebGPU model produced repetitive or unstable tokens and was automatically stopped and unloaded. Switch to an **FP32 Safe (`*-q4f32_1-MLC`)** model in **Models** for clean on-device synthesis._',
           );
 
           const elapsed = Math.round(performance.now() - startTime);
@@ -804,7 +888,7 @@ export default function App() {
             },
             signal: controller.signal,
             onDelta: (partial) => {
-              if (!stage2Corrupted && isCorruptedLlmOutput(partial)) {
+              if (!stage2Corrupted && isCorruptedLlmOutput(partial, {expectedEnglish})) {
                 stage2Corrupted = true;
                 controller.abort();
                 interruptModelGeneration();
@@ -817,7 +901,11 @@ export default function App() {
               }
             },
           });
-          if (!stage2Corrupted && !isCorruptedLlmOutput(refined) && refined.trim().length > 20) {
+          if (
+            !stage2Corrupted &&
+            !isCorruptedLlmOutput(refined, {expectedEnglish}) &&
+            refined.trim().length > 20
+          ) {
             finalOutput = refined;
           }
         }
@@ -865,7 +953,11 @@ export default function App() {
       deepVerifyEnabled,
       docsEnabled,
       genSettings,
+      indexing.errors,
+      indexing.label,
+      indexing.status,
       isGenerating,
+      isOnline,
       knowledgeChunks,
       memoryNotes,
       performWebSearch,
@@ -916,10 +1008,34 @@ export default function App() {
     setLoadStatusText('');
   }, []);
 
+  const handleClearModelCacheById = useCallback(async (modelId: string) => {
+    const removed = await clearModelCacheById(modelId);
+    setActiveModelId(getActiveModelId());
+    return removed;
+  }, []);
+
+  const refreshWorkspaceModelsDiscovery = useCallback(
+    async (
+      rootOverride?: FileSystemDirectoryHandle | null,
+      connectedOverride?: boolean,
+    ) => {
+      const targetRoot = rootOverride !== undefined ? rootOverride : workspaceRoot;
+      const isConnected =
+        connectedOverride !== undefined ? connectedOverride : workspaceMode === 'fs-handle';
+      const discovery = await discoverLocalWorkspaceModels(
+        targetRoot,
+        getKittaAndroidBridge(),
+        isConnected,
+      );
+      setWorkspaceModelsDiscovery(discovery);
+      setLocalPackages(discovery.packages);
+    },
+    [workspaceMode, workspaceRoot],
+  );
+
   const handleRefreshLocalModels = useCallback(async () => {
-    const pkgs = await scanLocalWorkspaceModels(workspaceRoot);
-    setLocalPackages(pkgs);
-  }, [workspaceRoot]);
+    await refreshWorkspaceModelsDiscovery();
+  }, [refreshWorkspaceModelsDiscovery]);
 
   // Receive Android SAF folder selection results (ACTION_OPEN_DOCUMENT_TREE) via reliable queue-and-pull bridge
   useEffect(() => {
@@ -956,6 +1072,8 @@ export default function App() {
             setWorkspaceMode('vault');
             setWorkspaceName('Kitta Device Vault');
             setWorkspaceNotice('');
+            setLocalPackages([]);
+            setWorkspaceModelsDiscovery({status: 'disconnected', packages: []});
             setFiles(await loadVaultFiles());
             return;
           }
@@ -1002,80 +1120,120 @@ export default function App() {
             ignoredNonDocs;
 
           if (payload.purpose === 'knowledge') {
-            indexCancelRef.current = false;
-            const errors = [...skippedReasons];
-            const newChunksBySource = new Map<string, KnowledgeChunk[]>();
-            let processed = 0;
-            let indexedCount = 0;
-            let failedCount = 0;
+            const batchId = payload.batchId || `single-${Date.now()}`;
+            const isFirstBatch = !payload.batchIndex || payload.batchIndex === 0;
+            const isFinalBatch = payload.isFinal !== false;
+            const totalInScan = payload.totalFilesInScan ?? pickedFiles.length;
 
-            setIndexing({
-              active: true,
-              current: 0,
-              total: pickedFiles.length,
-              label: payload.restored
-                ? `Restoring Knowledge folder "${folderTitle}"…`
-                : `Indexing folder "${folderTitle}"…`,
-              errors: [],
-              status: 'running',
-              discovered: discoveredFiles,
-            });
+            if (isFirstBatch) {
+              indexCancelRef.current = false;
+              knowledgeBatchStateRef.current = {
+                batchId,
+                processed: 0,
+                indexed: 0,
+                failed: 0,
+                errors: [],
+              };
+            }
+
+            if (
+              !knowledgeBatchStateRef.current ||
+              knowledgeBatchStateRef.current.batchId !== batchId
+            ) {
+              knowledgeBatchStateRef.current = {
+                batchId,
+                processed: 0,
+                indexed: 0,
+                failed: 0,
+                errors: [],
+              };
+            }
+
+            const batchState = knowledgeBatchStateRef.current;
+            if (skippedReasons.length > 0) {
+              batchState.errors.push(...skippedReasons);
+            }
+
+            const newChunksBySource = new Map<string, KnowledgeChunk[]>();
+
+            if (isFirstBatch) {
+              setIndexing({
+                active: true,
+                current: 0,
+                total: totalInScan,
+                label: payload.restored
+                  ? `Restoring Knowledge folder "${folderTitle}"…`
+                  : `Indexing folder "${folderTitle}"…`,
+                errors: [],
+                status: 'running',
+                discovered: discoveredFiles,
+              });
+            }
 
             for (let i = 0; i < pickedFiles.length; i++) {
               if (indexCancelRef.current) break;
               const item = pickedFiles[i];
-              processed++;
+              batchState.processed++;
               setIndexing({
                 active: true,
-                current: processed,
-                total: pickedFiles.length,
+                current: batchState.processed,
+                total: totalInScan,
                 label: `Indexing ${item.path}`,
-                errors: [...errors],
+                errors: [...batchState.errors],
                 status: 'running',
                 discovered: discoveredFiles,
-                indexed: indexedCount,
-                failed: failedCount,
+                indexed: batchState.indexed,
+                failed: batchState.failed,
                 skipped: skippedCount,
               });
               try {
                 const text = await extractNativeFileText(item.name, item.encoding, item.content);
                 if (!text.trim()) {
-                  failedCount++;
-                  errors.push(`${item.path}: Empty or unreadable text`);
+                  batchState.failed++;
+                  batchState.errors.push(`${item.path}: Empty or unreadable text`);
                   continue;
                 }
                 newChunksBySource.set(item.path, createChunksForDocument(item.path, text));
-                indexedCount++;
+                batchState.indexed++;
               } catch (err) {
-                failedCount++;
-                errors.push(`${item.path}: ${err instanceof Error ? err.message : String(err)}`);
+                batchState.failed++;
+                batchState.errors.push(
+                  `${item.path}: ${err instanceof Error ? err.message : String(err)}`,
+                );
               }
             }
 
-            const prevChunks = knowledgeChunksRef.current;
-            const remaining = prevChunks.filter((c) => !newChunksBySource.has(c.source));
-            const added = [...newChunksBySource.values()].flat();
-            const merged = [...remaining, ...added];
+            if (newChunksBySource.size > 0 || isFinalBatch) {
+              const prevChunks = knowledgeChunksRef.current;
+              const remaining = prevChunks.filter((c) => !newChunksBySource.has(c.source));
+              const added = [...newChunksBySource.values()].flat();
+              const merged = [...remaining, ...added];
 
-            try {
-              await persistKnowledgeChunks(merged);
-            } catch (storageErr) {
-              const errMsg = `Storage write failed: ${
-                storageErr instanceof Error ? storageErr.message : String(storageErr)
-              }`;
-              setIndexing({
-                active: false,
-                current: processed,
-                total: pickedFiles.length,
-                label: `Failed to save Knowledge Base for "${folderTitle}"`,
-                errors: [errMsg, ...errors],
-                status: 'error',
-                discovered: discoveredFiles,
-                indexed: indexedCount,
-                failed: failedCount,
-                skipped: skippedCount,
-                truncated: fileLimitReached || depthLimitReached || payloadLimitReached,
-              });
+              try {
+                await persistKnowledgeChunks(merged);
+              } catch (storageErr) {
+                const errMsg = `Storage write failed: ${
+                  storageErr instanceof Error ? storageErr.message : String(storageErr)
+                }`;
+                setIndexing({
+                  active: false,
+                  current: batchState.processed,
+                  total: totalInScan,
+                  label: `Failed to save Knowledge Base for "${folderTitle}"`,
+                  errors: [errMsg, ...batchState.errors],
+                  status: 'error',
+                  discovered: discoveredFiles,
+                  indexed: batchState.indexed,
+                  failed: batchState.failed,
+                  skipped: skippedCount,
+                  truncated: fileLimitReached || depthLimitReached || payloadLimitReached,
+                });
+                knowledgeBatchStateRef.current = null;
+                return;
+              }
+            }
+
+            if (!isFinalBatch && !indexCancelRef.current) {
               return;
             }
 
@@ -1097,27 +1255,28 @@ export default function App() {
             const noteSuffix = notes.length > 0 ? ` (${notes.join('; ')})` : '';
             const status = wasCancelled
               ? 'cancelled'
-              : truncated || failedCount > 0 || errors.length > 0
+              : truncated || batchState.failed > 0 || batchState.errors.length > 0
                 ? 'partial'
                 : 'complete';
 
             setIndexing({
               active: false,
-              current: processed,
-              total: pickedFiles.length,
+              current: batchState.processed,
+              total: totalInScan,
               label: wasCancelled
-                ? `Indexing cancelled for "${folderTitle}" — processed ${processed} of ${pickedFiles.length} (${indexedCount} saved)`
+                ? `Indexing cancelled for "${folderTitle}" — processed ${batchState.processed} of ${totalInScan} (${batchState.indexed} saved)`
                 : truncated
                   ? `Partially indexed "${folderTitle}"${noteSuffix}`
                   : `${payload.restored ? 'Restored' : 'Indexed'} folder "${folderTitle}"${noteSuffix}`,
-              errors,
+              errors: [...batchState.errors],
               status,
               discovered: discoveredFiles,
-              indexed: indexedCount,
-              failed: failedCount,
+              indexed: batchState.indexed,
+              failed: batchState.failed,
               skipped: skippedCount,
               truncated,
             });
+            knowledgeBatchStateRef.current = null;
             return;
           }
 
@@ -1220,6 +1379,11 @@ export default function App() {
           } else {
             setWorkspaceNotice('');
           }
+
+          // Automatically discover Workspace models/ subfolders on Android SAF connect/restore
+          if (!payload.isSubfolder) {
+            void refreshWorkspaceModelsDiscovery(null, true);
+          }
         } catch (err) {
           setWorkspaceNotice(
             `Could not read selected folder: ${err instanceof Error ? err.message : String(err)}`,
@@ -1257,7 +1421,7 @@ export default function App() {
       window.removeEventListener('focus', drainPendingFolder);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [persistKnowledgeChunks]);
+  }, [persistKnowledgeChunks, refreshWorkspaceModelsDiscovery]);
 
   const handleReadWorkspaceFile = useCallback(async (path: string): Promise<string> => {
     const bridge = getKittaAndroidBridge();
@@ -1350,7 +1514,7 @@ export default function App() {
         try {
           const f = await (entry as FileSystemFileHandle).getFile();
           const sizeKB = Math.max(1, Math.round(f.size / 1024));
-          const isOfficeDoc = /\.(pdf|docx|xlsx)$/i.test(name);
+          const isOfficeDoc = /\.(pdf|docx|xlsx|pptx)$/i.test(name);
           if (isOfficeDoc || !isSupportedKnowledgeFile(name) || f.size > 4 * 1024 * 1024) {
             collected.push({
               path: name,
@@ -1411,8 +1575,9 @@ export default function App() {
       } else {
         setWorkspaceNotice('');
       }
-      const pkgs = await scanLocalWorkspaceModels(dir);
-      setLocalPackages(pkgs);
+      const discovery = await discoverLocalWorkspaceModels(dir, null, true);
+      setWorkspaceModelsDiscovery(discovery);
+      setLocalPackages(discovery.packages);
     } finally {
       setIsConnectingFolder(false);
     }
@@ -1493,6 +1658,8 @@ export default function App() {
     setWorkspaceMode('vault');
     setWorkspaceName('Kitta Device Vault');
     setWorkspaceNotice('');
+    setLocalPackages([]);
+    setWorkspaceModelsDiscovery({status: 'disconnected', packages: []});
     bridge?.disconnectFolder?.();
     setFiles(await loadVaultFiles());
   }, []);
@@ -1503,7 +1670,7 @@ export default function App() {
       const writeToConnectedRoot = workspaceMode === 'fs-handle' && Boolean(workspaceRoot);
 
       for (const file of Array.from(fileList)) {
-        if (!isSupportedKnowledgeFile(file.name) || /\.(pdf|docx|xlsx)$/i.test(file.name)) continue;
+        if (!isSupportedKnowledgeFile(file.name) || /\.(pdf|docx|xlsx|pptx)$/i.test(file.name)) continue;
         try {
           const text = normalizeUnicodeText(await file.text());
           const relPath =
@@ -1734,7 +1901,7 @@ export default function App() {
     async (question: string, activeFile: WorkspaceFile | null) => {
       if (isGenerating) return;
       const hits = searchKnowledgeIndex(knowledgeChunks, question, 6);
-      const {context: ragContext, refs} = formatKnowledgeEvidence(hits);
+      const {context: ragContext, refs} = formatKnowledgeEvidence(hits, knowledgeChunks);
 
       const engine = getActiveEngine();
       if (!engine) {
@@ -1855,7 +2022,7 @@ export default function App() {
         }
         if (file.size > MAX_BROWSER_KNOWLEDGE_FILE_BYTES) {
           skippedCount++;
-          errors.push(`${rel}: Exceeds 8 MB limit`);
+          errors.push(`${rel}: Exceeds 16 MB limit`);
           continue;
         }
 
@@ -1977,6 +2144,9 @@ export default function App() {
         discoveredFiles++;
         if (!isSupportedKnowledgeFile(name)) {
           ignoredNonDocs++;
+          if (ignoredNonDocs <= 25) {
+            errors.push(`${name}: unsupported format`);
+          }
           continue;
         }
         if (scannedFiles.length >= MAX_BROWSER_FILES_SCAN) {
@@ -1987,7 +2157,7 @@ export default function App() {
           const f = await (entry as FileSystemFileHandle).getFile();
           if (f.size > MAX_BROWSER_KNOWLEDGE_FILE_BYTES) {
             skippedBySize++;
-            errors.push(`${name}: Exceeds 8 MB limit`);
+            errors.push(`${name}: Exceeds 16 MB limit`);
             continue;
           }
           scannedFiles.push({rel: name, file: f});
@@ -2165,7 +2335,7 @@ export default function App() {
       });
       try {
         let extracted = '';
-        const isBinaryDoc = /\.(pdf|docx|xlsx)$/i.test(f.name);
+        const isBinaryDoc = /\.(pdf|docx|xlsx|pptx)$/i.test(f.name);
         if (isBinaryDoc) {
           if (f.origin === 'fs-handle' && bridge?.readFolderFile) {
             const parsed = JSON.parse(bridge.readFolderFile(f.path)) as {
@@ -2390,15 +2560,19 @@ export default function App() {
           <ModelsView
             catalog={catalog}
             localPackages={localPackages}
+            workspaceModelsDiscovery={workspaceModelsDiscovery}
             activeModelId={activeModelId}
             loadingModelId={loadingModelId}
             loadProgress={loadProgress}
             loadStatusText={loadStatusText}
+            deviceLostNotice={deviceLostNotice}
             webGpuAvailable={diagnostics?.webGpuAvailable ?? 'gpu' in navigator}
             webllmSource={diagnostics?.webllmSource || 'ready'}
             workspaceConnected={workspaceMode === 'fs-handle'}
             onLoadModel={handleLoadModel}
             onUnloadModel={handleUnloadModel}
+            onClearModelCacheById={handleClearModelCacheById}
+            onDismissDeviceLost={() => setDeviceLostNotice('')}
             onRefreshLocalModels={handleRefreshLocalModels}
             onGoToFiles={() => setActiveTab('files')}
           />

@@ -273,13 +273,42 @@ export function isGemmaModel(modelId: string | null): boolean {
   return /gemma/i.test(modelId || '');
 }
 
-/**
- * Detects severely corrupted WebGPU token soup (e.g., FP16 shader NaN/overflow
- * mixing 3+ unrelated script families like Cyrillic + CJK/Kana + Arabic + Thai
- * or glued random CamelCase vocab fragments).
- */
-export function isCorruptedLlmOutput(text: string): boolean {
+export function isEnglishQuery(text: string): boolean {
   const sample = String(text || '').trim();
+  if (!sample) return false;
+  const hasLatin = /[A-Za-z]/.test(sample);
+  const hasIndic = /[\u0900-\u097F\u0C80-\u0CFF]/.test(sample);
+  const asksForIndic = /\b(kannada|hindi|marathi|sanskrit|devanagari|translate|transliterate)\b/i.test(sample);
+  return hasLatin && !hasIndic && !asksForIndic;
+}
+
+/**
+ * Detects severely corrupted WebGPU token soup (FP16 shader NaN/overflow mixing
+ * unrelated scripts), single-character loops, multi-word repetition loops,
+ * or unexpected non-English script drift on pure English queries.
+ */
+export function isCorruptedLlmOutput(
+  text: string,
+  options?: {expectedEnglish?: boolean},
+): boolean {
+  const sample = String(text || '').trim();
+  if (sample.length < 20) return false;
+
+  // Single-character runaway repetition (e.g. "aaaaaaaaaaaaaaa" or "............... ")
+  if (/(.)\1{14,}/.test(sample)) return true;
+
+  // Multi-word n-gram repetition loop (same 2-4 word phrase repeated 4+ times consecutively)
+  if (/(\S+(?:\s+\S+){1,3})\s*(?:\1\s*){3,}/i.test(sample)) return true;
+
+  // Single-word runaway repetition (same word repeated 6+ times consecutively)
+  if (/(\b[\p{L}\p{M}]{2,}\b)(?:[\s,.;:!?]+\1){5,}/iu.test(sample)) return true;
+
+  // Unexpected script drift: English query receiving substantial Indic script output
+  if (options?.expectedEnglish) {
+    const indicChars = (sample.match(/[\u0900-\u097F\u0C80-\u0CFF]/g) || []).length;
+    if (indicChars >= 12) return true;
+  }
+
   if (sample.length < 28) return false;
 
   const scriptFamilies = [
@@ -307,6 +336,45 @@ export function isCorruptedLlmOutput(text: string): boolean {
   }
 
   return false;
+}
+
+/**
+ * Sanitizes and deduplicates raw web search results, dropping malformed entries
+ * or unsafe URLs while preserving result order.
+ */
+export function deduplicateWebSources(
+  rawSources: unknown,
+  options?: {excludeWikipedia?: boolean; maxResults?: number},
+): Array<{title: string; url: string; content: string}> {
+  if (!Array.isArray(rawSources)) return [];
+  const seenUrls = new Set<string>();
+  const out: Array<{title: string; url: string; content: string}> = [];
+  const limit = options?.maxResults ?? 8;
+
+  for (const entry of rawSources) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const rawUrl = typeof rec.url === 'string' ? rec.url.trim() : '';
+    const safeUrl = sanitizeHttpUrl(rawUrl);
+    if (!safeUrl) continue;
+    if (options?.excludeWikipedia && /wikipedia\.org/i.test(safeUrl)) continue;
+
+    const canonical = safeUrl.replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+    if (seenUrls.has(canonical)) continue;
+    seenUrls.add(canonical);
+
+    const rawTitle = typeof rec.title === 'string' ? rec.title.trim() : '';
+    const rawContent =
+      typeof rec.content === 'string'
+        ? rec.content.trim()
+        : typeof rec.snippet === 'string'
+          ? rec.snippet.trim()
+          : '';
+    const title = rawTitle || safeUrl;
+    out.push({title, url: safeUrl, content: rawContent});
+    if (out.length >= limit) break;
+  }
+  return out;
 }
 
 export interface LlmMessage {

@@ -143,10 +143,48 @@ async function extractZipEntries(
   return entries;
 }
 
+function renderDocxTableAsMarkdown(tableXml: string): string {
+  const rowMatches = tableXml.match(/<w:tr\b[^>]*>[\s\S]*?<\/w:tr>/g) || [];
+  const rows: string[][] = [];
+  for (const rowXml of rowMatches) {
+    const cellMatches = rowXml.match(/<w:tc\b[^>]*>[\s\S]*?<\/w:tc>/g) || [];
+    const cells = cellMatches.map((cellXml) =>
+      normalizeUnicodeText(
+        decodeXmlEntities(
+          cellXml
+            .replace(/<w:tab\b[^>]*\/>/g, ' ')
+            .replace(/<w:br\b[^>]*\/>/g, ' ')
+            .replace(/<\/w:p>/g, ' ')
+            .replace(/<[^>]+>/g, ''),
+        ),
+      )
+        .replace(/\|/g, '\\|')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    );
+    if (cells.some(Boolean)) rows.push(cells);
+  }
+  if (!rows.length) return '';
+  const colCount = Math.max(...rows.map((r) => r.length));
+  const pad = (r: string[]) => {
+    const copy = r.slice();
+    while (copy.length < colCount) copy.push('');
+    return `| ${copy.join(' | ')} |`;
+  };
+  const header = pad(rows[0]);
+  const sep = `| ${Array(colCount).fill('---').join(' | ')} |`;
+  const body = rows.slice(1).map(pad);
+  return `\n${[header, sep, ...body].join('\n')}\n`;
+}
+
 async function parseDocx(buffer: ArrayBuffer): Promise<string> {
   const entries = await extractZipEntries(
     buffer,
-    (name) => name === 'word/document.xml' || /^word\/(header|footer)\d+\.xml$/i.test(name),
+    (name) =>
+      name === 'word/document.xml' ||
+      name === 'word/footnotes.xml' ||
+      name === 'word/endnotes.xml' ||
+      /^word\/(header|footer)\d+\.xml$/i.test(name),
   );
   const docXml = entries.get('word/document.xml');
   if (!docXml) throw new Error('DOCX document.xml not found.');
@@ -163,28 +201,104 @@ async function parseDocx(buffer: ArrayBuffer): Promise<string> {
     .filter((k) => /^word\/footer\d+\.xml$/i.test(k))
     .sort((a, b) => partNum(a) - partNum(b))
     .map((k) => entries.get(k) || '');
+  const footnoteXml = entries.get('word/footnotes.xml') || '';
+  const endnoteXml = entries.get('word/endnotes.xml') || '';
 
-  const extractWordXml = (xml: string) =>
-    normalizeUnicodeText(
+  const extractWordXml = (xml: string) => {
+    // Convert <w:tbl> blocks to Markdown pipe tables before stripping general tags
+    const placeholders: string[] = [];
+    const withTableTokens = xml.replace(/<w:tbl\b[^>]*>[\s\S]*?<\/w:tbl>/g, (tbl) => {
+      const md = renderDocxTableAsMarkdown(tbl);
+      const token = `@@KITTA_TBL_${placeholders.length}@@`;
+      placeholders.push(md);
+      return `\n${token}\n`;
+    });
+
+    let text = normalizeUnicodeText(
       decodeXmlEntities(
-        xml
+        withTableTokens
           .replace(/<w:tab\b[^>]*\/>/g, '\t')
           .replace(/<w:br\b[^>]*\/>/g, '\n')
-          .replace(/<\/w:tc>/g, ' | ')
-          .replace(/<\/w:tr>/g, '\n')
           .replace(/<\/w:p>/g, '\n')
           .replace(/<[^>]+>/g, ''),
       ),
-    )
+    );
+
+    for (let i = 0; i < placeholders.length; i++) {
+      text = text.replace(`@@KITTA_TBL_${i}@@`, placeholders[i]);
+    }
+
+    return text
       .replace(/[ \t]+\n/g, '\n')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
+  };
 
-  // Preserve header, body, and footer layout while keeping Kannada & Devanagari Unicode intact
-  return [...headerXmls, docXml, ...footerXmls]
-    .map(extractWordXml)
-    .filter(Boolean)
-    .join('\n\n');
+  const parts = [...headerXmls, docXml, ...footerXmls].map(extractWordXml).filter(Boolean);
+  const footnotesText = footnoteXml ? extractWordXml(footnoteXml) : '';
+  const endnotesText = endnoteXml ? extractWordXml(endnoteXml) : '';
+  if (footnotesText) parts.push(`## Footnotes\n${footnotesText}`);
+  if (endnotesText) parts.push(`## Endnotes\n${endnotesText}`);
+
+  // Preserve header, body, tables, footer, footnotes, and endnotes while keeping Kannada & Devanagari Unicode intact
+  return parts.join('\n\n');
+}
+
+async function parsePptx(buffer: ArrayBuffer): Promise<string> {
+  const entries = await extractZipEntries(
+    buffer,
+    (name) =>
+      /^ppt\/slides\/slide\d+\.xml$/i.test(name) ||
+      /^ppt\/notesSlides\/notesSlide\d+\.xml$/i.test(name),
+  );
+
+  const extractSlideNum = (name: string): number => {
+    const m = name.match(/(\d+)\.xml$/i);
+    return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+  };
+
+  const extractPresentationXml = (xml: string): string => {
+    const paragraphs = xml.match(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/g) || [];
+    const lines: string[] = [];
+    for (const p of paragraphs) {
+      const runs = p.match(/<a:t\b[^>]*>[\s\S]*?<\/a:t>/g) || [];
+      if (!runs.length) continue;
+      const line = normalizeUnicodeText(
+        decodeXmlEntities(runs.map((r) => r.replace(/<[^>]+>/g, '')).join('')),
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (line) lines.push(line);
+    }
+    return lines.join('\n');
+  };
+
+  const slideNames = [...entries.keys()]
+    .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+    .sort((a, b) => extractSlideNum(a) - extractSlideNum(b));
+
+  const notesByNum = new Map<number, string>();
+  for (const key of entries.keys()) {
+    if (/^ppt\/notesSlides\/notesSlide\d+\.xml$/i.test(key)) {
+      const num = extractSlideNum(key);
+      const noteText = extractPresentationXml(entries.get(key) || '');
+      if (noteText) notesByNum.set(num, noteText);
+    }
+  }
+
+  const sections: string[] = [];
+  for (const slideName of slideNames) {
+    const slideNum = extractSlideNum(slideName);
+    const body = extractPresentationXml(entries.get(slideName) || '');
+    const notes = notesByNum.get(slideNum) || '';
+    if (!body && !notes) continue;
+    const block = [`## Slide ${slideNum}`];
+    if (body) block.push(body);
+    if (notes) block.push(`Notes:\n${notes}`);
+    sections.push(block.join('\n'));
+  }
+
+  return normalizeUnicodeText(sections.join('\n\n')).trim();
 }
 
 async function parseXlsx(buffer: ArrayBuffer): Promise<string> {
@@ -265,34 +379,173 @@ function decodePdfUtf16BeHex(hex: string): string {
   return out;
 }
 
-function extractPdfOperatorsFromStream(content: string, extracted: string[]): void {
-  const hexMatches = content.match(/<FEFF[0-9A-Fa-f\s]+>/g) || [];
-  for (const hm of hexMatches) {
-    const decoded = decodePdfUtf16BeHex(hm.slice(1, -1));
-    if (decoded.trim()) extracted.push(decoded.trim());
-  }
+export function parsePdfToUnicodeCMap(streams: string[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const stream of streams) {
+    if (!stream.includes('beginbfchar') && !stream.includes('beginbfrange')) continue;
 
-  const tjMatches = content.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g) || [];
-  for (const m of tjMatches) {
-    const inner = m
-      .replace(/\)\s*Tj$/, '')
-      .slice(1)
-      .replace(/\\n/g, '\n')
-      .replace(/\\r/g, '')
-      .replace(/\\([()\\])/g, '$1');
-    if (inner.trim()) extracted.push(inner.trim());
-  }
-
-  const tjArrayMatches = content.match(/\[([\s\S]*?)\]\s*TJ/g) || [];
-  for (const arr of tjArrayMatches) {
-    const parts: string[] = [];
-    const litRx = /\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
-    let match: RegExpExecArray | null;
-    while ((match = litRx.exec(arr)) !== null) {
-      parts.push(match[1].replace(/\\([()\\])/g, '$1'));
+    // Parse beginbfchar ... endbfchar pairs: <srcHex> <dstUnicodeHex>
+    const bfcharBlocks = stream.match(/beginbfchar[\s\S]*?endbfchar/g) || [];
+    for (const block of bfcharBlocks) {
+      const pairRx = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g;
+      let m: RegExpExecArray | null;
+      while ((m = pairRx.exec(block)) !== null) {
+        const src = m[1].toUpperCase();
+        const dst = decodePdfUtf16BeHex(m[2].length === 2 ? `00${m[2]}` : m[2]);
+        if (dst) map.set(src, dst);
+      }
     }
-    const joined = parts.join('').trim();
-    if (joined) extracted.push(joined);
+
+    // Parse beginbfrange ... endbfrange ranges: <start> <end> <dstStart> or <start> <end> [<d1> <d2>...]
+    const bfrangeBlocks = stream.match(/beginbfrange[\s\S]*?endbfrange/g) || [];
+    for (const block of bfrangeBlocks) {
+      const rangeRx = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([^\]]+)\])/g;
+      let m: RegExpExecArray | null;
+      while ((m = rangeRx.exec(block)) !== null) {
+        const startCode = parseInt(m[1], 16);
+        const endCode = parseInt(m[2], 16);
+        const hexWidth = m[1].length;
+        if (!Number.isInteger(startCode) || !Number.isInteger(endCode) || endCode < startCode) {
+          continue;
+        }
+        const span = Math.min(endCode - startCode, 512);
+        if (m[3]) {
+          const dstBase = parseInt(m[3], 16);
+          for (let offset = 0; offset <= span; offset++) {
+            const srcKey = (startCode + offset).toString(16).toUpperCase().padStart(hexWidth, '0');
+            const dstHex = (dstBase + offset).toString(16).padStart(4, '0');
+            const decoded = decodePdfUtf16BeHex(dstHex);
+            if (decoded) map.set(srcKey, decoded);
+          }
+        } else if (m[4]) {
+          const arrHex = m[4].match(/<([0-9A-Fa-f]+)>/g) || [];
+          for (let offset = 0; offset <= span && offset < arrHex.length; offset++) {
+            const srcKey = (startCode + offset).toString(16).toUpperCase().padStart(hexWidth, '0');
+            const rawDst = arrHex[offset].slice(1, -1);
+            const decoded = decodePdfUtf16BeHex(rawDst.length === 2 ? `00${rawDst}` : rawDst);
+            if (decoded) map.set(srcKey, decoded);
+          }
+        }
+      }
+    }
+  }
+  return map;
+}
+
+function decodePdfHexWithCMap(hex: string, cmap?: Map<string, string>): string {
+  const clean = hex.replace(/\s+/g, '').toUpperCase();
+  if (!clean) return '';
+  if (clean.startsWith('FEFF')) {
+    return decodePdfUtf16BeHex(clean);
+  }
+  if (cmap && cmap.size > 0) {
+    let out = '';
+    let matched = false;
+    // Try 4-hex-digit (2-byte CID) lookup first, falling back to 2-hex-digit lookup
+    for (let i = 0; i < clean.length; ) {
+      if (i + 4 <= clean.length) {
+        const k4 = clean.slice(i, i + 4);
+        const mapped4 = cmap.get(k4);
+        if (mapped4 !== undefined) {
+          out += mapped4;
+          matched = true;
+          i += 4;
+          continue;
+        }
+      }
+      if (i + 2 <= clean.length) {
+        const k2 = clean.slice(i, i + 2);
+        const mapped2 = cmap.get(k2);
+        if (mapped2 !== undefined) {
+          out += mapped2;
+          matched = true;
+          i += 2;
+          continue;
+        }
+        const byteVal = parseInt(k2, 16);
+        if (byteVal >= 0x20 && byteVal <= 0x7e) {
+          out += String.fromCharCode(byteVal);
+        }
+        i += 2;
+      } else {
+        break;
+      }
+    }
+    if (matched) return out;
+  }
+  return '';
+}
+
+function decodePdfLiteralString(raw: string): string {
+  return raw
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '')
+    .replace(/\\t/g, '\t')
+    .replace(/\\([()\\])/g, '$1');
+}
+
+function extractPdfOperatorsFromStream(
+  content: string,
+  extracted: string[],
+  cmap?: Map<string, string>,
+): void {
+  // Scan ordered PDF text/positioning operators so Td/TD/Tm/T* preserve line breaks cleanly
+  const opRx =
+    /(?:<([0-9A-Fa-f\s]+)>\s*Tj|\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj|\[([\s\S]*?)\]\s*TJ|(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(?:Td|TD)|(?:(?:-?\d+(?:\.\d+)?\s+){5}-?\d+(?:\.\d+)?)\s+Tm|\bT\*|\bET\b)/g;
+  let currentLine = '';
+  const flushLine = () => {
+    const trimmed = currentLine.replace(/[ \t]+/g, ' ').trim();
+    if (trimmed) extracted.push(trimmed);
+    currentLine = '';
+  };
+
+  let m: RegExpExecArray | null;
+  let foundOperator = false;
+  while ((m = opRx.exec(content)) !== null) {
+    foundOperator = true;
+    const full = m[0];
+    if (m[1] !== undefined) {
+      const decoded = decodePdfHexWithCMap(m[1], cmap);
+      if (decoded) currentLine += decoded;
+    } else if (m[2] !== undefined) {
+      currentLine += decodePdfLiteralString(m[2]);
+    } else if (m[3] !== undefined) {
+      const arr = m[3];
+      const itemRx = /\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([0-9A-Fa-f\s]+)>|(-?\d+(?:\.\d+)?)/g;
+      let im: RegExpExecArray | null;
+      while ((im = itemRx.exec(arr)) !== null) {
+        if (im[1] !== undefined) {
+          currentLine += decodePdfLiteralString(im[1]);
+        } else if (im[2] !== undefined) {
+          currentLine += decodePdfHexWithCMap(im[2], cmap);
+        } else if (im[3] !== undefined) {
+          const kern = parseFloat(im[3]);
+          if (kern <= -140 && currentLine && !currentLine.endsWith(' ')) {
+            currentLine += ' ';
+          }
+        }
+      }
+    } else if (m[5] !== undefined) {
+      // Td / TD vertical shift -> emit newline if ty != 0
+      const ty = parseFloat(m[5]);
+      if (Math.abs(ty) > 0.5) {
+        flushLine();
+      } else if (currentLine && !currentLine.endsWith(' ')) {
+        currentLine += ' ';
+      }
+    } else if (full.endsWith('Tm') || full === 'T*' || full === 'ET') {
+      flushLine();
+    }
+  }
+  flushLine();
+
+  // Also capture standalone UTF-16BE <FEFF...> metadata/text strings if no text operators matched
+  if (!foundOperator) {
+    const hexMatches = content.match(/<FEFF[0-9A-Fa-f\s]+>/gi) || [];
+    for (const hm of hexMatches) {
+      const decoded = decodePdfUtf16BeHex(hm.slice(1, -1));
+      if (decoded.trim()) extracted.push(decoded.trim());
+    }
   }
 }
 
@@ -331,7 +584,7 @@ async function inflatePdfStreams(bytes: Uint8Array): Promise<string[]> {
         try {
           const outBuf = await safeDecompressBytes(slice, fmt);
           const decoded = new TextDecoder('latin1').decode(outBuf);
-          if (/Tj|TJ|<FEFF/i.test(decoded)) {
+          if (/Tj|TJ|<FEFF|beginbfchar|beginbfrange/i.test(decoded)) {
             inflated.push(decoded);
             break;
           }
@@ -402,14 +655,16 @@ async function parsePdfLite(buffer: ArrayBuffer): Promise<{text: string; warning
     warnings.push('Used offline LiteParse PDF stream extractor.');
   }
 
-  // Offline fallback: inflate compressed FlateDecode streams + scan raw operators & Indic Unicode
+  // Offline fallback: inflate compressed FlateDecode streams, build ToUnicode CMap, and scan operators & Indic Unicode
   const latin1 = new TextDecoder('latin1').decode(bytes);
-  const extracted: string[] = [];
-  extractPdfOperatorsFromStream(latin1, extracted);
-
   const inflatedStreams = await inflatePdfStreams(bytes);
+  const cmap = parsePdfToUnicodeCMap([latin1, ...inflatedStreams]);
+
+  const extracted: string[] = [];
+  extractPdfOperatorsFromStream(latin1, extracted, cmap);
+
   for (const s of inflatedStreams) {
-    extractPdfOperatorsFromStream(s, extracted);
+    extractPdfOperatorsFromStream(s, extracted, cmap);
   }
 
   // Also scan raw UTF-8 Kannada/Devanagari text segments if embedded directly
@@ -439,6 +694,17 @@ export async function liteParseFile(file: File): Promise<LiteParseResult> {
       scripts: detectScripts(text),
       format: 'DOCX (LiteParse)',
       pageCount: Math.max(1, Math.ceil(text.length / 2400)),
+      warnings,
+    };
+  }
+
+  if (name.endsWith('.pptx')) {
+    const text = await parsePptx(await file.arrayBuffer());
+    return {
+      text,
+      scripts: detectScripts(text),
+      format: 'PPTX (LiteParse)',
+      pageCount: Math.max(1, (text.match(/^## Slide \d+/gm) || []).length),
       warnings,
     };
   }

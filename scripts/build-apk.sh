@@ -92,8 +92,13 @@ javac -source 11 -target 11 \
   --output "$WORK_DIR/dex" \
   $(find "$WORK_DIR/classes" -name "*.class")
 
-# 5. Package classes*.dex into APK
+# 5. Package classes*.dex into APK and verify POSIX forward-slash entry paths before zipalign/apksigner
 (cd "$WORK_DIR/dex" && zip -q -u "$WORK_DIR/unsigned.apk" classes*.dex)
+if unzip -Z1 "$WORK_DIR/unsigned.apk" | grep -q '\\\\'; then
+  echo "ERROR: unsigned.apk contains Windows backslash entry paths!" >&2
+  exit 1
+fi
+unzip -Z1 "$WORK_DIR/unsigned.apk" | grep -qx 'assets/www/index.html'
 
 # 6. Zipalign on 4-byte boundary
 "$BUILD_TOOLS/zipalign" -f -p 4 "$WORK_DIR/unsigned.apk" "$WORK_DIR/aligned.apk"

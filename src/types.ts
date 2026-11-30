@@ -77,6 +77,19 @@ export interface LocalModelPackage {
   fileCount?: number;
 }
 
+export type WorkspaceModelsDiscoveryStatus =
+  | 'disconnected'
+  | 'populated'
+  | 'empty'
+  | 'missing'
+  | 'error';
+
+export interface WorkspaceModelsDiscovery {
+  status: WorkspaceModelsDiscoveryStatus;
+  packages: LocalModelPackage[];
+  message?: string;
+}
+
 export interface WorkspaceFile {
   path: string;
   name: string;

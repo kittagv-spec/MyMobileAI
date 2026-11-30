@@ -14,6 +14,8 @@ export interface KittaAndroidBridge {
   disconnectFolder?: () => void;
   takePendingFolderResult?: () => string | null;
   readFolderFile?: (relativePath: string) => string;
+  readWorkspaceFile?: (relativePath: string) => string;
+  scanWorkspaceModelsJson?: () => string;
   saveFile?: (relativePath: string, content: string) => boolean;
   webSearchJson?: (query: string) => string;
   saveExportedFile?: (fileName: string, mimeType: string, content: string) => boolean;

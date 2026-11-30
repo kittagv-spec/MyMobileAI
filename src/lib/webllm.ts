@@ -3,6 +3,7 @@ import type {
   LocalModelPackage,
   ModelCatalogItem,
   RuntimeDiagnostics,
+  WorkspaceModelsDiscovery,
 } from '../types';
 import {isCorruptedLlmOutput, type LlmMessage} from './tools';
 
@@ -267,14 +268,49 @@ export type ModelLoadStage =
   | 'engine-init'
   | 'coherence-check';
 
+interface WebGpuDeviceLike {
+  lost?: Promise<{reason?: string; message?: string}>;
+}
+
 interface WebGpuAdapterLike {
   info?: {vendor?: string; architecture?: string; description?: string};
+  requestDevice?: () => Promise<WebGpuDeviceLike>;
 }
 
 interface NavigatorGpuLike {
   gpu?: {
     requestAdapter?: () => Promise<WebGpuAdapterLike | null>;
   };
+}
+
+type DeviceLostListener = (reason: string) => void;
+const deviceLostListeners = new Set<DeviceLostListener>();
+
+export function subscribeWebGpuDeviceLost(listener: DeviceLostListener): () => void {
+  deviceLostListeners.add(listener);
+  return () => {
+    deviceLostListeners.delete(listener);
+  };
+}
+
+export async function handleWebGpuDeviceLost(reason: string): Promise<void> {
+  await unloadModel();
+  for (const listener of deviceLostListeners) {
+    try {
+      listener(reason);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function attachWebGpuDeviceLostWatcher(device: WebGpuDeviceLike | null | undefined): void {
+  if (!device?.lost || typeof device.lost.then !== 'function') return;
+  void device.lost.then((info) => {
+    if (info?.reason === 'destroyed') return;
+    const msg = info?.message || info?.reason || 'WebGPU device was lost.';
+    void handleWebGpuDeviceLost(msg);
+  });
 }
 
 export async function checkWebGpuReadiness(
@@ -608,23 +644,31 @@ export async function streamLocalCompletion(params: {
     req.repetition_penalty = genSettings.repetitionPenalty;
   }
 
-  const stream = (await activeEngine.chat.completions.create(req)) as AsyncIterable<{
-    choices?: Array<{delta?: {content?: string}}>;
-  }>;
-
   let full = '';
-  for await (const chunk of stream) {
-    if (signal.aborted) {
-      interruptModelGeneration();
-      break;
+  try {
+    const stream = (await activeEngine.chat.completions.create(req)) as AsyncIterable<{
+      choices?: Array<{delta?: {content?: string}}>;
+    }>;
+
+    for await (const chunk of stream) {
+      if (signal.aborted) {
+        interruptModelGeneration();
+        break;
+      }
+      const delta = chunk?.choices?.[0]?.delta?.content || '';
+      if (delta) {
+        full += delta;
+        onDelta(full);
+      }
     }
-    const delta = chunk?.choices?.[0]?.delta?.content || '';
-    if (delta) {
-      full += delta;
-      onDelta(full);
+    return full;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (/device\s*lost|gpu\s*device|vulkan\s*lost|context\s*lost/i.test(msg)) {
+      await handleWebGpuDeviceLost(msg);
     }
+    throw err;
   }
-  return full;
 }
 
 export async function runModelSanityTest(): Promise<{
@@ -675,13 +719,70 @@ export async function runModelSanityTest(): Promise<{
   return {passed: allPassed, details};
 }
 
-export async function scanLocalWorkspaceModels(
+export async function discoverLocalWorkspaceModels(
   workspaceRoot: FileSystemDirectoryHandle | null,
-): Promise<LocalModelPackage[]> {
-  if (!workspaceRoot) return [];
+  androidBridge?: {scanWorkspaceModelsJson?: () => string} | null,
+  workspaceConnected = Boolean(workspaceRoot),
+): Promise<WorkspaceModelsDiscovery> {
+  // 1. Android SAF bridge discovery (uses persisted workspace tree URI)
+  if (!workspaceRoot && androidBridge?.scanWorkspaceModelsJson) {
+    try {
+      const raw = androidBridge.scanWorkspaceModelsJson();
+      const parsed = JSON.parse(raw) as {
+        status?: WorkspaceModelsDiscovery['status'];
+        packages?: LocalModelPackage[];
+        message?: string;
+      };
+      const status = parsed.status || (parsed.packages?.length ? 'populated' : 'empty');
+      const packages = Array.isArray(parsed.packages)
+        ? parsed.packages.slice().sort((a, b) => a.folderName.localeCompare(b.folderName))
+        : [];
+      return {
+        status,
+        packages,
+        message: parsed.message,
+      };
+    } catch (err) {
+      return {
+        status: 'error',
+        packages: [],
+        message: `Failed to inspect workspace models/: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  if (!workspaceRoot) {
+    return {
+      status: workspaceConnected ? 'error' : 'disconnected',
+      packages: [],
+      message: workspaceConnected
+        ? 'Connected workspace handle is unavailable for models/ inspection. Reconnect the workspace folder in Files.'
+        : undefined,
+    };
+  }
+
+  let modelsDir: FileSystemDirectoryHandle;
+  try {
+    modelsDir = await workspaceRoot.getDirectoryHandle('models', {create: false});
+  } catch (err) {
+    const name = err instanceof Error ? err.name : '';
+    const msg = err instanceof Error ? err.message : String(err);
+    if (name === 'NotFoundError' || /not\s*found/i.test(msg)) {
+      return {
+        status: 'missing',
+        packages: [],
+        message: 'Connected workspace does not contain a models/ folder yet.',
+      };
+    }
+    return {
+      status: 'error',
+      packages: [],
+      message: `Unable to access workspace models/ folder: ${msg}`,
+    };
+  }
+
   const packages: LocalModelPackage[] = [];
   try {
-    const modelsDir = await workspaceRoot.getDirectoryHandle('models', {create: false});
     const dirIter = (
       modelsDir as unknown as {
         entries: () => AsyncIterable<[string, FileSystemHandle]>;
@@ -689,8 +790,22 @@ export async function scanLocalWorkspaceModels(
     ).entries();
 
     for await (const [folderName, handle] of dirIter) {
-      if (handle.kind !== 'directory') continue;
+      if (folderName.startsWith('.')) continue;
+      if (handle.kind === 'file') continue;
       const dirHandle = handle as FileSystemDirectoryHandle;
+      let fileCount = 0;
+      try {
+        const subIter = (
+          dirHandle as unknown as {entries?: () => AsyncIterable<[string, FileSystemHandle]>}
+        ).entries?.();
+        if (subIter) {
+          for await (const [childName] of subIter) {
+            if (!childName.startsWith('.')) fileCount++;
+          }
+        }
+      } catch {
+        // File count is optional metadata
+      }
       try {
         const manifestHandle = await dirHandle.getFileHandle('kitta-model.json', {create: false});
         const text = await (await manifestHandle.getFile()).text();
@@ -698,6 +813,7 @@ export async function scanLocalWorkspaceModels(
         if (!parsed.model_id) {
           packages.push({
             folderName,
+            fileCount,
             error: 'kitta-model.json is missing model_id.',
           });
         } else {
@@ -705,23 +821,60 @@ export async function scanLocalWorkspaceModels(
             folderName,
             modelId: parsed.model_id,
             source: parsed.source || 'local workspace',
+            fileCount,
           });
         }
       } catch (err) {
-        packages.push({
-          folderName,
-          error: err instanceof Error ? err.message : 'Unable to read kitta-model.json',
-        });
+        const errName = err instanceof Error ? err.name : '';
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (errName === 'NotFoundError' || /not\s*found/i.test(errMsg)) {
+          packages.push({
+            folderName,
+            source: 'local subfolder (no kitta-model.json)',
+            fileCount,
+          });
+        } else {
+          packages.push({
+            folderName,
+            fileCount,
+            error: errMsg || 'Unable to read kitta-model.json',
+          });
+        }
       }
     }
-  } catch {
-    return [];
+  } catch (err) {
+    return {
+      status: 'error',
+      packages: [],
+      message: `Unable to enumerate models/ subfolders: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
-  return packages;
+
+  packages.sort((a, b) => a.folderName.localeCompare(b.folderName));
+  if (packages.length === 0) {
+    return {
+      status: 'empty',
+      packages: [],
+      message: 'models/ folder exists, but contains no model subfolders yet.',
+    };
+  }
+  return {
+    status: 'populated',
+    packages,
+    message: `Found ${packages.length} subfolder${packages.length === 1 ? '' : 's'} in models/.`,
+  };
+}
+
+export async function scanLocalWorkspaceModels(
+  workspaceRoot: FileSystemDirectoryHandle | null,
+  androidBridge?: {scanWorkspaceModelsJson?: () => string} | null,
+): Promise<LocalModelPackage[]> {
+  const result = await discoverLocalWorkspaceModels(workspaceRoot, androidBridge, Boolean(workspaceRoot));
+  return result.packages;
 }
 
 export async function clearWebLLMBrowserCache(): Promise<number> {
-  if (!('caches' in window)) return 0;
+  if (typeof caches === 'undefined') return 0;
   const names = await caches.keys();
   let deleted = 0;
   for (const name of names) {
@@ -731,6 +884,31 @@ export async function clearWebLLMBrowserCache(): Promise<number> {
     }
   }
   return deleted;
+}
+
+export async function clearModelCacheById(modelId: string): Promise<number> {
+  if (typeof caches === 'undefined' || !modelId.trim()) return 0;
+  if (activeModelId === modelId) {
+    await unloadModel();
+  }
+  const needle = modelId.toLowerCase();
+  const baseNeedle = needle.replace(/-mlc$/i, '');
+  const names = await caches.keys();
+  let deletedEntries = 0;
+
+  for (const name of names) {
+    if (!/webllm|mlc|tvm|wasm/i.test(name)) continue;
+    const cache = await caches.open(name);
+    const reqs = await cache.keys();
+    for (const req of reqs) {
+      const urlLower = req.url.toLowerCase();
+      if (urlLower.includes(needle) || urlLower.includes(baseNeedle)) {
+        const ok = await cache.delete(req);
+        if (ok) deletedEntries++;
+      }
+    }
+  }
+  return deletedEntries;
 }
 
 export async function collectRuntimeDiagnostics(): Promise<RuntimeDiagnostics> {

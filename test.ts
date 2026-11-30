@@ -6,8 +6,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  answerKnowledgeInventoryQuestion,
   createChunksForDocument,
+  formatKnowledgeEvidence,
+  isSupportedKnowledgeFile,
+  MAX_FILE_BYTES,
   searchKnowledgeIndex,
+  splitIntoChunks,
   tokenizeUnicode,
 } from './src/lib/knowledge.ts';
 import {
@@ -15,16 +20,19 @@ import {
   detectScripts,
   liteParseFile,
   normalizeUnicodeText,
+  parsePdfToUnicodeCMap,
 } from './src/lib/liteparse.ts';
 import {
   answerLocalTimeQuestion,
   answerSimpleMathQuestion,
   buildChatExportFilename,
   buildContextMessages,
+  deduplicateWebSources,
   enrichMarketFollowUpQuery,
   extractMarketEntity,
   formatSessionAsMarkdown,
   isCorruptedLlmOutput,
+  isEnglishQuery,
   looksLikeMarketQuery,
   needsCurrentWebInfo,
   normalizeIndicDigits,
@@ -33,6 +41,7 @@ import {
 } from './src/lib/tools.ts';
 import {
   DEFAULT_GEN_SETTINGS,
+  DEFAULT_SYSTEM_PROMPT,
   idbSet,
   resetDatabaseConnectionForTest,
   safeStorageGet,
@@ -41,13 +50,17 @@ import {
   saveKnowledgeChunks,
 } from './src/lib/storage.ts';
 import {
+  attachWebGpuDeviceLostWatcher,
   checkWebGpuReadiness,
   classifyModelLoadError,
+  clearModelCacheById,
+  discoverLocalWorkspaceModels,
   getActiveEngine,
   getActiveModelId,
   loadModelById,
   resetWebLLMStateForTest,
   setWebLLMModuleForTest,
+  subscribeWebGpuDeviceLost,
   unloadModel,
 } from './src/lib/webllm.ts';
 
@@ -1084,6 +1097,421 @@ test('Audit Runtime, Server, Android Bridge & Exit Confirmation (C3–C7, H3–H
   assert.ok(
     mainActivity.includes('AlertDialog') && mainActivity.includes('Close Kitta Mobile AI?'),
     'App closing confirmation: MainActivity.java must show native AlertDialog confirmation in onBackPressed()',
+  );
+});
+
+// Helper: builds a minimal stored (method=0) ZIP archive in memory for DOCX/PPTX LiteParse unit tests
+function buildStoredZip(files: Record<string, string>): Uint8Array<ArrayBuffer> {
+  const enc = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const [name, content] of Object.entries(files)) {
+    const nameBytes = enc.encode(name);
+    const dataBytes = enc.encode(content);
+
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(8, 0, true); // stored
+    lv.setUint32(18, dataBytes.length, true);
+    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    localHeader.set(nameBytes, 30);
+
+    const centralHeader = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(centralHeader.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint32(20, dataBytes.length, true);
+    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    centralHeader.set(nameBytes, 46);
+
+    localParts.push(localHeader, dataBytes);
+    centralParts.push(centralHeader);
+    offset += localHeader.length + dataBytes.length;
+  }
+
+  const cdOffset = offset;
+  const cdSize = centralParts.reduce((s, b) => s + b.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, Object.keys(files).length, true);
+  ev.setUint16(10, Object.keys(files).length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, cdOffset, true);
+
+  const totalLen = offset + cdSize + eocd.length;
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const part of [...localParts, ...centralParts, eocd]) {
+    out.set(part, pos);
+    pos += part.length;
+  }
+  return out;
+}
+
+// 11. Functional Defect Priorities 1-4 & Enhancement Plan (IMP-01 through IMP-11) Tests
+test('Priority 1 (IMP-01, IMP-06, IMP-10): web source deduplication, repetition loop guard, and English script-drift protection', () => {
+  const cleaned = deduplicateWebSources(
+    [
+      null,
+      {title: 'Bad JS', url: 'javascript:alert(1)', content: 'nope'},
+      {title: 'TCS Quote', url: 'https://finance.yahoo.com/quote/TCS.NS/', content: 'Live price'},
+      {title: 'TCS Duplicate', url: 'https://finance.yahoo.com/quote/TCS.NS#summary', content: 'Dup'},
+      {title: 'TCS Wiki', url: 'https://en.wikipedia.org/wiki/TCS', content: 'Wiki article'},
+      {title: 'NSE Page', url: 'https://www.nseindia.com/get-quotes/equity?symbol=TCS', snippet: 'NSE'},
+    ],
+    {excludeWikipedia: true},
+  );
+  assert.equal(cleaned.length, 2, 'Must drop invalid/JS/duplicate/Wikipedia market sources');
+  assert.equal(cleaned[0].title, 'TCS Quote');
+  assert.equal(cleaned[1].content, 'NSE');
+
+  // Single-character repetition loop
+  assert.equal(isCorruptedLlmOutput('Answer: aaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), true);
+  // Multi-word n-gram repetition loop
+  assert.equal(
+    isCorruptedLlmOutput(
+      'The share price is The share price is The share price is The share price is The share price is',
+    ),
+    true,
+  );
+  // Single-word Kannada loop
+  assert.equal(
+    isCorruptedLlmOutput('ಬೆಂಗಳೂರು ಬೆಂಗಳೂರು ಬೆಂಗಳೂರು ಬೆಂಗಳೂರು ಬೆಂಗಳೂರು ಬೆಂಗಳೂರು ಬೆಂಗಳೂರು'),
+    true,
+  );
+
+  // English query detection & unexpected script drift
+  assert.equal(isEnglishQuery('What is the today share price of TCS from NSE?'), true);
+  assert.equal(isEnglishQuery('Translate hello to Kannada'), false);
+  assert.equal(isEnglishQuery('ಬೆಂಗಳೂರು ಹವಾಮಾನ ಹೇಗಿದೆ?'), false);
+  assert.equal(
+    isCorruptedLlmOutput(
+      'ಇದು ಅನಿರೀಕ್ಷಿತ ಕನ್ನಡ ಪಠ್ಯವಾಗಿದೆ ಮತ್ತು ಇಂಗ್ಲಿಷ್ ಪ್ರಶ್ನೆಗೆ ತಪ್ಪು ಉತ್ತರವಾಗಿದೆ.',
+      {expectedEnglish: true},
+    ),
+    true,
+  );
+  assert.equal(
+    isCorruptedLlmOutput(
+      'ಬೆಂಗಳೂರು ಕರ್ನಾಟಕದ ರಾಜಧಾನಿ ಮತ್ತು ಪ್ರಮುಖ ತಂತ್ರಜ್ಞಾನ ಕೇಂದ್ರವಾಗಿದೆ.',
+      {expectedEnglish: false},
+    ),
+    false,
+  );
+
+  const envExample = fs.readFileSync(path.resolve('.env.example'), 'utf8');
+  assert.ok(
+    envExample.includes('WEB_SEARCH_PROVIDER') &&
+      envExample.includes('TAVILY_API_KEY') &&
+      envExample.includes('SERPER_API_KEY') &&
+      envExample.includes('BRAVE_SEARCH_API_KEY') &&
+      envExample.includes('SEARXNG_URL'),
+    '.env.example must document all multi-portal search variables',
+  );
+});
+
+test('Priority 2 (IMP-02, IMP-08): deterministic Knowledge Base inventory, manifest header, Indic-safe chunking, and tuned defaults', () => {
+  // Empty KB inventory response
+  const emptyAns = answerKnowledgeInventoryQuestion('List all items from knowledge base', []);
+  assert.ok(emptyAns && /empty/i.test(emptyAns), 'Empty KB must explicitly report empty state');
+
+  // Storage/listing error response
+  const errAns = answerKnowledgeInventoryQuestion('Show indexed files in knowledge base', [], {
+    indexError: 'IndexedDB read failed',
+  });
+  assert.ok(errAns && errAns.includes('IndexedDB read failed'));
+
+  // Populated KB inventory returns real sources and chunk counts with zero hallucination
+  const chunks = [
+    ...createChunksForDocument('notes/alpha.md', 'Alpha content about Kitta.'),
+    ...createChunksForDocument('reports/q4-summary.pdf', 'Q4 summary text.'),
+    ...createChunksForDocument('reports/q4-summary.pdf', 'Second chunk.'),
+  ];
+  // Deduplicate IDs for realistic multi-chunk source
+  chunks[2].id = 'reports/q4-summary.pdf::1';
+  const popAns = answerKnowledgeInventoryQuestion('List all items from knowledge base', chunks);
+  assert.ok(popAns);
+  assert.ok(popAns.includes('notes/alpha.md'));
+  assert.ok(popAns.includes('reports/q4-summary.pdf'));
+  assert.equal(popAns.includes('document1.pdf'), false, 'Must never hallucinate fake filenames');
+
+  // Non-inventory prompt returns null
+  assert.equal(answerKnowledgeInventoryQuestion('What does alpha say about Kitta?', chunks), null);
+
+  // formatKnowledgeEvidence prepends [Indexed Knowledge Documents: ...] manifest
+  const hits = searchKnowledgeIndex(chunks, 'Kitta', 3);
+  const formatted = formatKnowledgeEvidence(hits, chunks);
+  assert.ok(
+    formatted.context.startsWith('[Indexed Knowledge Documents: notes/alpha.md, reports/q4-summary.pdf]'),
+    'formatKnowledgeEvidence must prepend indexed document manifest',
+  );
+
+  // Indic-safe chunking must never start a chunk with a combining mark or split right after virama
+  const kannadaLong = 'ಕರ್ನಾಟಕದ\u0CCD\u0CB0'.repeat(120);
+  const knChunks = splitIntoChunks(kannadaLong, 80, 15);
+  assert.ok(knChunks.length > 2);
+  for (const ch of knChunks) {
+    assert.equal(
+      /^[\u0C80-\u0C83\u0CBC\u0CBE-\u0CCD\u0CD5-\u0CD6]/.test(ch),
+      false,
+      'Chunk must not begin with an orphaned Kannada combining mark/virama',
+    );
+    assert.equal(
+      /[\u094D\u0CCD]$/.test(ch),
+      false,
+      'Chunk must not end with a dangling Indic virama',
+    );
+  }
+
+  // IMP-08 defaults: temperature 0.2, repetitionPenalty 1.15, pure English DEFAULT_SYSTEM_PROMPT
+  assert.equal(DEFAULT_GEN_SETTINGS.temperature, 0.2);
+  assert.equal(DEFAULT_GEN_SETTINGS.repetitionPenalty, 1.15);
+  assert.equal(
+    /[\u0900-\u097F\u0C80-\u0CFF]/.test(DEFAULT_SYSTEM_PROMPT),
+    false,
+    'DEFAULT_SYSTEM_PROMPT should not embed raw Indic script glyphs that bias small models on English prompts',
+  );
+});
+
+test('Priority 3 (IMP-03, IMP-09): LiteParse PPTX slides+notes, DOCX pipe tables+footnotes, PDF ToUnicode CMap, and 16 MB/batching', async () => {
+  assert.equal(MAX_FILE_BYTES, 16 * 1024 * 1024);
+  assert.equal(isSupportedKnowledgeFile('deck.pptx'), true);
+
+  // 1. PPTX numerical ordering (slide1, slide2, slide10) + notes
+  const pptxBytes = buildStoredZip({
+    'ppt/slides/slide10.xml': '<p:sld><a:p><a:r><a:t>Final Slide Ten</a:t></a:r></a:p></p:sld>',
+    'ppt/slides/slide2.xml': '<p:sld><a:p><a:r><a:t>Second Slide Content</a:t></a:r></a:p></p:sld>',
+    'ppt/slides/slide1.xml': '<p:sld><a:p><a:r><a:t>Intro Slide ಕನ್ನಡ</a:t></a:r></a:p></p:sld>',
+    'ppt/notesSlides/notesSlide1.xml': '<p:notes><a:p><a:r><a:t>Speaker note for intro</a:t></a:r></a:p></p:notes>',
+  });
+  const pptxRes = await liteParseFile(new File([pptxBytes], 'roadmap.pptx'));
+  assert.equal(pptxRes.format, 'PPTX (LiteParse)');
+  assert.ok(pptxRes.text.includes('Intro Slide ಕನ್ನಡ'));
+  assert.ok(pptxRes.text.includes('Speaker note for intro'));
+  assert.ok(
+    pptxRes.text.indexOf('## Slide 1') < pptxRes.text.indexOf('## Slide 2') &&
+      pptxRes.text.indexOf('## Slide 2') < pptxRes.text.indexOf('## Slide 10'),
+    'PPTX slides must be sorted numerically (1 -> 2 -> 10)',
+  );
+
+  // 2. DOCX Markdown pipe tables + footnotes + endnotes
+  const docxBytes = buildStoredZip({
+    'word/document.xml':
+      '<w:document><w:body><w:p><w:r><w:t>Quarterly Table</w:t></w:r></w:p>' +
+      '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Symbol</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Price</w:t></w:r></w:p></w:tc></w:tr>' +
+      '<w:tr><w:tc><w:p><w:r><w:t>TCS</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>3850</w:t></w:r></w:p></w:tc></w:tr></w:tbl>' +
+      '</w:body></w:document>',
+    'word/footnotes.xml': '<w:footnotes><w:footnote><w:p><w:r><w:t>Footnote alpha</w:t></w:r></w:p></w:footnote></w:footnotes>',
+    'word/endnotes.xml': '<w:endnotes><w:endnote><w:p><w:r><w:t>Endnote omega</w:t></w:r></w:p></w:endnote></w:endnotes>',
+  });
+  const docxRes = await liteParseFile(new File([docxBytes], 'report.docx'));
+  assert.ok(docxRes.text.includes('| Symbol | Price |'), 'DOCX table must render as Markdown pipe table');
+  assert.ok(docxRes.text.includes('| --- | --- |'), 'DOCX table must include Markdown separator row');
+  assert.ok(docxRes.text.includes('| TCS | 3850 |'));
+  assert.ok(docxRes.text.includes('## Footnotes') && docxRes.text.includes('Footnote alpha'));
+  assert.ok(docxRes.text.includes('## Endnotes') && docxRes.text.includes('Endnote omega'));
+
+  // 3. PDF ToUnicode CMap + Td/T* positioning newlines
+  const cmapStream =
+    '1 beginbfchar\n<0001> <004B>\nendbfchar\n1 beginbfrange\n<0002> <0005> <0041>\nendbfrange';
+  const cmap = parsePdfToUnicodeCMap([cmapStream]);
+  assert.equal(cmap.get('0001'), 'K');
+  assert.equal(cmap.get('0002'), 'A');
+  assert.equal(cmap.get('0005'), 'D');
+
+  const syntheticPdf =
+    '%PDF-1.4\n1 0 obj\n<<>>\nstream\n' +
+    cmapStream +
+    '\nendstream\nendobj\n2 0 obj\n<<>>\nstream\nBT\n<00010002> Tj\n0 -14 Td\n(Line Two) Tj\nT*\n(Line Three) Tj\nET\nendstream\nendobj\n%%EOF';
+  const pdfRes = await liteParseFile(new File([syntheticPdf], 'cmap.pdf', {type: 'application/pdf'}));
+  assert.ok(pdfRes.text.includes('KA'), 'PDF ToUnicode CMap hex string must decode via CMap');
+  assert.ok(pdfRes.text.includes('Line Two\nLine Three'), 'PDF Td/T* operators must preserve line breaks');
+
+  // 4. Native Android batching & 16 MB cap checks
+  const mainActivity = fs.readFileSync(
+    path.resolve('android-src/src/ai/kitta/mobile/MainActivity.java'),
+    'utf8',
+  );
+  assert.ok(
+    mainActivity.includes('MAX_FILE_BYTES = 16L * 1024L * 1024L') &&
+      mainActivity.includes('MAX_KNOWLEDGE_BATCH_FILES') &&
+      mainActivity.includes('readWorkspaceFile') &&
+      mainActivity.includes('unsupported format'),
+    'MainActivity.java must enforce 16 MB per-file limit, paginated Knowledge batching, readWorkspaceFile alias, and unsupported format skip reasons',
+  );
+});
+
+test('Priority 4 (IMP-04, IMP-07): workspace models/ discovery states (desktop + Android SAF), device.lost recovery, and per-model cache clear', async () => {
+  // 1. Disconnected
+  const disc = await discoverLocalWorkspaceModels(null, null, false);
+  assert.equal(disc.status, 'disconnected');
+  assert.deepEqual(disc.packages, []);
+
+  // 2. Desktop missing models/
+  const missingRoot = {
+    getDirectoryHandle: async () => {
+      const e = new Error('Not found');
+      e.name = 'NotFoundError';
+      throw e;
+    },
+  } as unknown as FileSystemDirectoryHandle;
+  const missingRes = await discoverLocalWorkspaceModels(missingRoot, null, true);
+  assert.equal(missingRes.status, 'missing');
+
+  // 3. Desktop permission error
+  const deniedRoot = {
+    getDirectoryHandle: async () => {
+      const e = new Error('Permission denied');
+      e.name = 'NotAllowedError';
+      throw e;
+    },
+  } as unknown as FileSystemDirectoryHandle;
+  const errRes = await discoverLocalWorkspaceModels(deniedRoot, null, true);
+  assert.equal(errRes.status, 'error');
+  assert.match(errRes.message || '', /Permission denied/i);
+
+  // 4. Desktop empty models/
+  const emptyRoot = {
+    getDirectoryHandle: async () => ({
+      entries: async function* () {},
+    }),
+  } as unknown as FileSystemDirectoryHandle;
+  const emptyRes = await discoverLocalWorkspaceModels(emptyRoot, null, true);
+  assert.equal(emptyRes.status, 'empty');
+
+  // 5. Desktop populated models/ (with manifest + without manifest)
+  const populatedRoot = {
+    getDirectoryHandle: async () => ({
+      entries: async function* () {
+        yield [
+          'configs',
+          {
+            kind: 'directory',
+            entries: async function* () {
+              yield ['tokenizer.json', {kind: 'file'}];
+            },
+            getFileHandle: async () => {
+              const e = new Error('Not found');
+              e.name = 'NotFoundError';
+              throw e;
+            },
+          },
+        ];
+        yield [
+          'qwen-local',
+          {
+            kind: 'directory',
+            entries: async function* () {
+              yield ['kitta-model.json', {kind: 'file'}];
+              yield ['weights.bin', {kind: 'file'}];
+            },
+            getFileHandle: async () => ({
+              getFile: async () => ({
+                text: async () => JSON.stringify({model_id: 'Qwen2.5-1.5B-Local', source: 'sdcard'}),
+              }),
+            }),
+          },
+        ];
+      },
+    }),
+  } as unknown as FileSystemDirectoryHandle;
+  const popRes = await discoverLocalWorkspaceModels(populatedRoot, null, true);
+  assert.equal(popRes.status, 'populated');
+  assert.equal(popRes.packages.length, 2);
+  assert.equal(popRes.packages[0].folderName, 'configs');
+  assert.equal(popRes.packages[0].fileCount, 1);
+  assert.equal(popRes.packages[1].modelId, 'Qwen2.5-1.5B-Local');
+  assert.equal(popRes.packages[1].fileCount, 2);
+
+  // 6. Android SAF bridge discovery
+  const androidRes = await discoverLocalWorkspaceModels(
+    null,
+    {
+      scanWorkspaceModelsJson: () =>
+        JSON.stringify({
+          status: 'populated',
+          packages: [{folderName: 'configs', source: 'local subfolder', fileCount: 3}],
+          message: 'Found 1 subfolder in models/.',
+        }),
+    },
+    true,
+  );
+  assert.equal(androidRes.status, 'populated');
+  assert.equal(androidRes.packages[0].folderName, 'configs');
+
+  // 7. WebGPU device.lost watcher triggers subscriber cleanly
+  let lostReason = '';
+  const unsub = subscribeWebGpuDeviceLost((reason) => {
+    lostReason = reason;
+  });
+  let resolveLost!: (info: {reason?: string; message?: string}) => void;
+  const lostPromise = new Promise<{reason?: string; message?: string}>((r) => {
+    resolveLost = r;
+  });
+  attachWebGpuDeviceLostWatcher({lost: lostPromise});
+  resolveLost({reason: 'unknown', message: 'GPU thermal reset'});
+  await new Promise((r) => setTimeout(r, 20));
+  unsub();
+  assert.equal(lostReason, 'GPU thermal reset');
+
+  // 8. Per-model cache clear removes only matching model URLs
+  const prevCaches = (globalThis as {caches?: unknown}).caches;
+  const deletedUrls: string[] = [];
+  try {
+    (globalThis as {caches?: unknown}).caches = {
+      keys: async () => ['webllm/model', 'unrelated-app-cache'],
+      open: async () => ({
+        keys: async () => [
+          {url: 'https://cdn.example/Qwen2.5-1.5B-Instruct-q4f32_1-MLC/shard_0.bin'},
+          {url: 'https://cdn.example/Llama-3.2-1B-Instruct-q4f32_1-MLC/shard_0.bin'},
+        ],
+        delete: async (req: {url: string}) => {
+          deletedUrls.push(req.url);
+          return true;
+        },
+      }),
+    };
+    const count = await clearModelCacheById('Qwen2.5-1.5B-Instruct-q4f32_1-MLC');
+    assert.equal(count, 1);
+    assert.deepEqual(deletedUrls, [
+      'https://cdn.example/Qwen2.5-1.5B-Instruct-q4f32_1-MLC/shard_0.bin',
+    ]);
+  } finally {
+    if (prevCaches === undefined) {
+      delete (globalThis as {caches?: unknown}).caches;
+    } else {
+      (globalThis as {caches?: unknown}).caches = prevCaches;
+    }
+  }
+});
+
+test('IMP-05, IMP-11 & Dev Server: mobile composer placeholder, toolbar shrink-0, pre-zipalign POSIX check, and HMR disabled', () => {
+  const chatView = fs.readFileSync(path.resolve('src/components/ChatView.tsx'), 'utf8');
+  assert.ok(chatView.includes("'Ask Kitta… (/web or /local)'"));
+  assert.ok(chatView.includes('whitespace-nowrap shrink-0'));
+
+  const buildApk = fs.readFileSync(path.resolve('scripts/build-apk.sh'), 'utf8');
+  const preZipPos = buildApk.indexOf('unsigned.apk contains Windows backslash');
+  const zipalignPos = buildApk.indexOf('"$BUILD_TOOLS/zipalign"');
+  assert.ok(
+    preZipPos > 0 && preZipPos < zipalignPos,
+    'build-apk.sh must validate POSIX forward-slash paths on unsigned.apk before zipalign',
+  );
+
+  const serverTs = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+  assert.ok(
+    serverTs.includes('hmr: false'),
+    'server.ts must disable Vite HMR WebSocket in middleware mode to prevent iframe WebSocket errors',
   );
 });
 

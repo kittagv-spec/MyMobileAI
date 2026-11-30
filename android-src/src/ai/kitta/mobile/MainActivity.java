@@ -54,8 +54,10 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "kitta_mobile_prefs";
     private static final String KEY_WORKSPACE_TREE_URI = "workspace_tree_uri";
     private static final String KEY_KNOWLEDGE_TREE_URI = "knowledge_tree_uri";
-    private static final long MAX_FILE_BYTES = 8L * 1024L * 1024L;
+    private static final long MAX_FILE_BYTES = 16L * 1024L * 1024L;
     private static final long MAX_KNOWLEDGE_PAYLOAD_BYTES = 24L * 1024L * 1024L;
+    private static final long MAX_KNOWLEDGE_BATCH_BYTES = 2L * 1024L * 1024L;
+    private static final int MAX_KNOWLEDGE_BATCH_FILES = 5;
     private static final int MAX_FILES_SCAN = 200;
     private static final int MAX_CURSOR_INSPECT = 5000;
 
@@ -285,6 +287,159 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 try {
                     out.put("error", e.getMessage() != null ? e.getMessage() : "Could not read file");
+                } catch (Exception ignored) {
+                }
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public String readWorkspaceFile(String relativePath) {
+            return readFolderFile(relativePath);
+        }
+
+        @JavascriptInterface
+        public String scanWorkspaceModelsJson() {
+            JSONObject out = new JSONObject();
+            JSONArray packages = new JSONArray();
+            try {
+                Uri tree = activeWorkspaceTreeUri;
+                if (tree == null) {
+                    String saved = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                            .getString(KEY_WORKSPACE_TREE_URI, null);
+                    if (saved != null && !saved.isEmpty()) {
+                        tree = Uri.parse(saved);
+                        activeWorkspaceTreeUri = tree;
+                    }
+                }
+                if (tree == null) {
+                    out.put("status", "disconnected");
+                    out.put("packages", packages);
+                    out.put("message", "No workspace folder connected.");
+                    return out.toString();
+                }
+
+                ContentResolver cr = getContentResolver();
+                String rootDocId = DocumentsContract.getTreeDocumentId(tree);
+                Uri rootChildrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, rootDocId);
+                String[] proj = new String[]{
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE
+                };
+
+                String modelsDocId = null;
+                try (Cursor c = cr.query(rootChildrenUri, proj, null, null, null)) {
+                    if (c == null) {
+                        out.put("status", "error");
+                        out.put("packages", packages);
+                        out.put("message", "Unable to inspect connected workspace folder (empty cursor).");
+                        return out.toString();
+                    }
+                    int colId = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+                    int colName = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                    int colMime = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                    while (c.moveToNext()) {
+                        String docId = colId >= 0 ? c.getString(colId) : null;
+                        String name = colName >= 0 ? c.getString(colName) : null;
+                        String mime = colMime >= 0 ? c.getString(colMime) : null;
+                        if (docId != null && name != null
+                                && DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)
+                                && "models".equalsIgnoreCase(name)) {
+                            modelsDocId = docId;
+                            break;
+                        }
+                    }
+                }
+
+                if (modelsDocId == null) {
+                    out.put("status", "missing");
+                    out.put("packages", packages);
+                    out.put("message", "Connected workspace does not contain a models/ folder yet.");
+                    return out.toString();
+                }
+
+                Uri modelsChildrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, modelsDocId);
+                try (Cursor mc = cr.query(modelsChildrenUri, proj, null, null, null)) {
+                    if (mc == null) {
+                        out.put("status", "error");
+                        out.put("packages", packages);
+                        out.put("message", "Unable to read models/ directory in connected workspace.");
+                        return out.toString();
+                    }
+                    int colId = mc.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+                    int colName = mc.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                    int colMime = mc.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                    while (mc.moveToNext()) {
+                        String subDocId = colId >= 0 ? mc.getString(colId) : null;
+                        String subName = colName >= 0 ? mc.getString(colName) : null;
+                        String subMime = colMime >= 0 ? mc.getString(colMime) : null;
+                        if (subDocId == null || subName == null || subName.startsWith(".")) continue;
+                        if (!DocumentsContract.Document.MIME_TYPE_DIR.equals(subMime)) continue;
+
+                        JSONObject pkg = new JSONObject();
+                        pkg.put("folderName", subName);
+                        int fileCount = 0;
+                        String manifestDocId = null;
+
+                        Uri subChildrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, subDocId);
+                        try (Cursor sc = cr.query(subChildrenUri, proj, null, null, null)) {
+                            if (sc != null) {
+                                int sColId = sc.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+                                int sColName = sc.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                                int sColMime = sc.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                                while (sc.moveToNext()) {
+                                    String childId = sColId >= 0 ? sc.getString(sColId) : null;
+                                    String childName = sColName >= 0 ? sc.getString(sColName) : null;
+                                    String childMime = sColMime >= 0 ? sc.getString(sColMime) : null;
+                                    if (childName == null || childName.startsWith(".")) continue;
+                                    fileCount++;
+                                    if (childId != null
+                                            && !DocumentsContract.Document.MIME_TYPE_DIR.equals(childMime)
+                                            && "kitta-model.json".equalsIgnoreCase(childName)) {
+                                        manifestDocId = childId;
+                                    }
+                                }
+                            }
+                        } catch (Exception ignored) {
+                        }
+                        pkg.put("fileCount", fileCount);
+
+                        if (manifestDocId != null) {
+                            try (InputStream in = cr.openInputStream(
+                                    DocumentsContract.buildDocumentUriUsingTree(tree, manifestDocId))) {
+                                if (in != null) {
+                                    byte[] rawBytes = readAllBytesCapped(in, 64 * 1024);
+                                    JSONObject manifest = new JSONObject(new String(rawBytes, StandardCharsets.UTF_8));
+                                    String modelId = manifest.optString("model_id", "").trim();
+                                    String source = manifest.optString("source", "local workspace").trim();
+                                    if (!modelId.isEmpty()) {
+                                        pkg.put("modelId", modelId);
+                                        pkg.put("source", source.isEmpty() ? "local workspace" : source);
+                                    } else {
+                                        pkg.put("error", "kitta-model.json is missing model_id.");
+                                    }
+                                }
+                            } catch (Exception me) {
+                                pkg.put("error", me.getMessage() != null ? me.getMessage() : "Unable to read kitta-model.json");
+                            }
+                        } else {
+                            pkg.put("source", "local subfolder (no kitta-model.json)");
+                        }
+                        packages.put(pkg);
+                    }
+                }
+
+                out.put("status", packages.length() > 0 ? "populated" : "empty");
+                out.put("packages", packages);
+                out.put("message", packages.length() > 0
+                        ? "Found " + packages.length() + " subfolder" + (packages.length() == 1 ? "" : "s") + " in models/."
+                        : "models/ folder exists, but contains no model subfolders yet.");
+            } catch (Exception e) {
+                try {
+                    out.put("status", "error");
+                    out.put("packages", packages);
+                    out.put("message", "Unable to inspect workspace models/: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
                 } catch (Exception ignored) {
                 }
             }
@@ -606,8 +761,8 @@ public class MainActivity extends Activity {
     private static String httpGetUtf8(String urlStr) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setRequestMethod("GET");
-        conn.setConnectTimeout(8000);
-        conn.setReadTimeout(8000);
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(10000);
         conn.setRequestProperty("User-Agent", "Kitta-Mobile-AI/5.1");
         int status = conn.getResponseCode();
         if (status < 200 || status >= 300) {
@@ -751,6 +906,67 @@ public class MainActivity extends Activity {
             if (stats.payloadLimitReached) {
                 skipped.add("Memory payload limit reached (" + (MAX_KNOWLEDGE_PAYLOAD_BYTES / (1024L * 1024L))
                         + " MB): " + stats.skippedByPayloadCap + " large file(s) skipped.");
+            }
+
+            if (isKnowledge) {
+                // Deliver Knowledge folder files in memory-safe paginated batches (<=5 files or <=2 MB per IPC payload)
+                String batchId = "kb-" + System.currentTimeMillis();
+                List<JSONArray> batches = new ArrayList<>();
+                JSONArray currentBatch = new JSONArray();
+                long currentBatchBytes = 0L;
+                for (int i = 0; i < filesArray.length(); i++) {
+                    JSONObject item = filesArray.optJSONObject(i);
+                    if (item == null) continue;
+                    String content = item.optString("content", "");
+                    long itemBytes = content.length() + 256L;
+                    if (currentBatch.length() > 0
+                            && (currentBatch.length() >= MAX_KNOWLEDGE_BATCH_FILES
+                                    || currentBatchBytes + itemBytes > MAX_KNOWLEDGE_BATCH_BYTES)) {
+                        batches.add(currentBatch);
+                        currentBatch = new JSONArray();
+                        currentBatchBytes = 0L;
+                    }
+                    currentBatch.put(item);
+                    currentBatchBytes += itemBytes;
+                }
+                if (currentBatch.length() > 0 || batches.isEmpty()) {
+                    batches.add(currentBatch);
+                }
+
+                int totalBatches = batches.size();
+                for (int b = 0; b < totalBatches; b++) {
+                    boolean isFinal = (b == totalBatches - 1);
+                    JSONObject batchResult = new JSONObject();
+                    batchResult.put("purpose", effectivePurpose);
+                    batchResult.put("restored", !persist && customDocId == null);
+                    batchResult.put("folderName", folderName);
+                    batchResult.put("treeUri", treeUri.toString());
+                    batchResult.put("docId", targetDocId);
+                    batchResult.put("isSubfolder", !targetDocId.equals(rootDocId));
+                    batchResult.put("rootDocId", rootDocId);
+                    batchResult.put("batchId", batchId);
+                    batchResult.put("batchIndex", b);
+                    batchResult.put("totalBatches", totalBatches);
+                    batchResult.put("isFinal", isFinal);
+                    batchResult.put("totalFilesInScan", filesArray.length());
+                    batchResult.put("files", batches.get(b));
+                    batchResult.put("subfolders", subfoldersArray);
+                    batchResult.put("skipped", isFinal ? new JSONArray(skipped) : new JSONArray());
+                    batchResult.put("skippedSubfolders", stats.skippedSubfolders);
+                    batchResult.put("ignoredNonDocs", stats.ignoredNonDocs);
+                    batchResult.put("discoveredFiles", stats.discoveredFiles);
+                    batchResult.put("processedFiles", stats.processedFiles);
+                    batchResult.put("skippedFiles", skipped.size());
+                    batchResult.put("skippedByLimit", stats.skippedByLimit);
+                    batchResult.put("skippedBySize", stats.skippedBySize);
+                    batchResult.put("skippedByPayloadCap", stats.skippedByPayloadCap);
+                    batchResult.put("fileLimitReached", stats.fileLimitReached);
+                    batchResult.put("depthLimitReached", stats.depthLimitReached);
+                    batchResult.put("payloadLimitReached", stats.payloadLimitReached);
+                    batchResult.put("maxFilesLimit", MAX_FILES_SCAN);
+                    queueAndNotifyFolderResult(batchResult.toString());
+                }
+                return;
             }
 
             JSONObject result = new JSONObject();
@@ -926,14 +1142,17 @@ public class MainActivity extends Activity {
                     continue;
                 }
 
-                // Knowledge indexing mode: ignore binary non-documents silently, index supported documents
+                // Knowledge indexing mode: classify unsupported non-documents with actionable reasons, index supported documents
                 if (!supportedDoc) {
                     stats.ignoredNonDocs++;
+                    if (stats.ignoredNonDocs <= 25) {
+                        skipped.add(name + ": unsupported format");
+                    }
                     continue;
                 }
                 if (size > MAX_FILE_BYTES) {
                     stats.skippedBySize++;
-                    skipped.add(name + ": exceeds 8 MB limit");
+                    skipped.add(name + ": exceeds 16 MB limit");
                     continue;
                 }
 
@@ -1012,7 +1231,10 @@ public class MainActivity extends Activity {
 
     private static boolean isBinaryOfficeDoc(String name) {
         String lower = name.toLowerCase();
-        return lower.endsWith(".pdf") || lower.endsWith(".docx") || lower.endsWith(".xlsx");
+        return lower.endsWith(".pdf")
+                || lower.endsWith(".docx")
+                || lower.endsWith(".xlsx")
+                || lower.endsWith(".pptx");
     }
 
     private static boolean isSupportedDocument(String name) {

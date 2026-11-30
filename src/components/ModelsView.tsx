@@ -1,5 +1,6 @@
 import React, {useMemo, useState} from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Cpu,
   FolderOpen,
@@ -8,21 +9,30 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
-import type {LocalModelPackage, ModelCatalogItem} from '../types';
+import type {
+  LocalModelPackage,
+  ModelCatalogItem,
+  WorkspaceModelsDiscovery,
+} from '../types';
 
 interface ModelsViewProps {
   catalog: ModelCatalogItem[];
   localPackages: LocalModelPackage[];
+  workspaceModelsDiscovery: WorkspaceModelsDiscovery;
   activeModelId: string | null;
   loadingModelId: string | null;
   loadProgress: number;
   loadStatusText: string;
+  deviceLostNotice?: string;
   webGpuAvailable: boolean;
   webllmSource: string;
   workspaceConnected: boolean;
   onLoadModel: (modelId: string) => Promise<void>;
   onUnloadModel: () => Promise<void>;
+  onClearModelCacheById: (modelId: string) => Promise<number>;
+  onDismissDeviceLost?: () => void;
   onRefreshLocalModels: () => Promise<void>;
   onGoToFiles: () => void;
 }
@@ -37,20 +47,26 @@ const TIER_LABELS: Record<ModelCatalogItem['tier'], string> = {
 export const ModelsView: React.FC<ModelsViewProps> = ({
   catalog,
   localPackages,
+  workspaceModelsDiscovery,
   activeModelId,
   loadingModelId,
   loadProgress,
   loadStatusText,
+  deviceLostNotice,
   webGpuAvailable,
   webllmSource,
   workspaceConnected,
   onLoadModel,
   onUnloadModel,
+  onClearModelCacheById,
+  onDismissDeviceLost,
   onRefreshLocalModels,
   onGoToFiles,
 }) => {
   const [query, setQuery] = useState('');
   const [showFullCatalog, setShowFullCatalog] = useState(false);
+  const [clearingModelId, setClearingModelId] = useState<string | null>(null);
+  const [cacheNotice, setCacheNotice] = useState<string>('');
 
   const visibleModels = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -65,6 +81,25 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       );
     });
   }, [catalog, query, showFullCatalog]);
+
+  const handleClearCacheForModel = async (modelId: string) => {
+    setClearingModelId(modelId);
+    setCacheNotice('');
+    try {
+      const removed = await onClearModelCacheById(modelId);
+      setCacheNotice(
+        removed > 0
+          ? `Cleared ${removed} cached ${removed === 1 ? 'entry' : 'entries'} for ${modelId}.`
+          : `No cached shards found for ${modelId}.`,
+      );
+    } catch (err) {
+      setCacheNotice(
+        `Could not clear cache for ${modelId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setClearingModelId(null);
+    }
+  };
 
   return (
     <div className="h-full overflow-y-auto px-4 lg:px-8 py-6">
@@ -91,6 +126,44 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
             </button>
           )}
         </div>
+
+        {/* WebGPU Device-Lost Recovery Banner */}
+        {deviceLostNotice && (
+          <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300/80 dark:border-amber-800 flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">WebGPU GPU context reset</div>
+                <p className="mt-0.5">{deviceLostNotice}</p>
+              </div>
+            </div>
+            {onDismissDeviceLost && (
+              <button
+                type="button"
+                onClick={onDismissDeviceLost}
+                aria-label="Dismiss GPU reset notice"
+                className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Per-model cache feedback */}
+        {cacheNotice && (
+          <div className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 flex items-center justify-between gap-2">
+            <span>{cacheNotice}</span>
+            <button
+              type="button"
+              onClick={() => setCacheNotice('')}
+              aria-label="Dismiss cache notice"
+              className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Active Loading Progress */}
         {loadingModelId && (
@@ -149,6 +222,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
               {visibleModels.map((model) => {
                 const isActive = activeModelId === model.id;
                 const isLoading = loadingModelId === model.id;
+                const isClearing = clearingModelId === model.id;
 
                 return (
                   <div
@@ -185,30 +259,42 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                         </p>
                       </div>
 
-                      <button
-                        type="button"
-                        disabled={Boolean(loadingModelId) || isActive || !webGpuAvailable}
-                        onClick={() => void onLoadModel(model.id)}
-                        className={`min-h-[44px] px-4 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-2 ${
-                          isActive
-                            ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300 cursor-default'
-                            : 'bg-slate-900 dark:bg-teal-600 text-white hover:opacity-90 disabled:opacity-40'
-                        }`}
-                      >
-                        {isLoading ? (
-                          <>
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                            <span>Loading…</span>
-                          </>
-                        ) : isActive ? (
-                          <span>Active</span>
-                        ) : (
-                          <>
-                            <Cpu className="w-4 h-4" />
-                            <span>Load model</span>
-                          </>
-                        )}
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={Boolean(loadingModelId) || isClearing}
+                          onClick={() => void handleClearCacheForModel(model.id)}
+                          title={`Clear cached weights for ${model.id}`}
+                          className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>{isClearing ? 'Clearing…' : 'Clear Cache'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(loadingModelId) || isActive || !webGpuAvailable}
+                          onClick={() => void onLoadModel(model.id)}
+                          className={`min-h-[44px] px-4 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-2 ${
+                            isActive
+                              ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300 cursor-default'
+                              : 'bg-slate-900 dark:bg-teal-600 text-white hover:opacity-90 disabled:opacity-40'
+                          }`}
+                        >
+                          {isLoading ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>Loading…</span>
+                            </>
+                          ) : isActive ? (
+                            <span>Active</span>
+                          ) : (
+                            <>
+                              <Cpu className="w-4 h-4" />
+                              <span>Load model</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -259,9 +345,20 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                     <span>Manage Workspace in Files</span>
                   </button>
                 </div>
+              ) : workspaceModelsDiscovery.status === 'error' ? (
+                <div className="mt-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300 leading-relaxed">
+                  {workspaceModelsDiscovery.message ||
+                    'Permission denied or unable to enumerate models/ in the connected workspace.'}
+                </div>
+              ) : workspaceModelsDiscovery.status === 'missing' ? (
+                <p className="mt-3 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Connected to workspace, but no <code className="font-mono">models/</code> folder
+                  exists at the workspace root yet.
+                </p>
               ) : localPackages.length === 0 ? (
                 <p className="mt-3 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Connected to workspace, but no subfolders were found in <code className="font-mono">models/</code> yet.
+                  <code className="font-mono">models/</code> folder found, but it contains no model
+                  subfolders yet.
                 </p>
               ) : (
                 <div className="mt-3 space-y-2.5">
@@ -278,6 +375,8 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                       ) : (
                         <div className="mt-1 text-slate-500 dark:text-slate-400">
                           Folder: {pkg.folderName}
+                          {typeof pkg.fileCount === 'number' ? ` · ${pkg.fileCount} items` : ''}
+                          {pkg.source ? ` · ${pkg.source}` : ''}
                         </div>
                       )}
                     </div>
