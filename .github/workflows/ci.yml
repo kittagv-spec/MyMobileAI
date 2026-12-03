@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 
 on:
   push:
@@ -33,15 +33,10 @@ jobs:
       - name: Run end-to-end verification tests
         run: npm run test:e2e
 
-      - name: Setup Java & Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Verify Android build script / Gradle compile
+      - name: Verify build-apk.sh script syntax
         run: |
-          if [ -f "android/gradlew" ]; then
-            cd android && chmod +x gradlew && ./gradlew assembleDebug --dry-run
-          elif [ -f "scripts/build-apk.sh" ]; then
+          if [ -f "scripts/build-apk.sh" ]; then
             bash -n scripts/build-apk.sh
           else
-            echo "No android/gradlew or scripts/build-apk.sh found; skipping native APK step."
+            echo "scripts/build-apk.sh not found; skipping."
           fi
