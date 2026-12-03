@@ -21,6 +21,7 @@ interface KnowledgeViewProps {
   onIndexWorkspace: () => Promise<void>;
   onStopIndexing: () => void;
   onClearIndex: () => Promise<void>;
+  onRetryIndexing?: () => void;
 }
 
 export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
@@ -31,6 +32,7 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
   onIndexWorkspace,
   onStopIndexing,
   onClearIndex,
+  onRetryIndexing,
 }) => {
   const [query, setQuery] = useState('');
   const [showErrors, setShowErrors] = useState(false);
@@ -148,6 +150,41 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
           </div>
         )}
 
+        {/* Persistence status (when indexing is not active) */}
+        {!indexing.active && indexing.persisted === false && (
+          <div className="p-4 rounded-2xl bg-rose-50/70 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-900/50">
+            <div className="flex items-center justify-between mb-2">
+              <span className="inline-flex items-center gap-2 text-xs font-semibold text-rose-900 dark:text-rose-300">
+                <AlertCircle className="w-4 h-4" />
+                <span>Index not saved to device storage</span>
+              </span>
+              {onRetryIndexing && (
+                <button
+                  type="button"
+                  onClick={onRetryIndexing}
+                  className="text-xs font-medium text-rose-700 dark:text-rose-400 hover:underline shrink-0"
+                >
+                  Retry saving
+                </button>
+              )}
+            </div>
+            <p className="text-xs text-rose-800 dark:text-rose-200 mt-1">
+              The knowledge index was processed but could not be written to IndexedDB.
+              It will be available this session but lost on restart. {indexing.errors.length}
+              error(s) may apply.
+            </p>
+          </div>
+        )}
+
+        {!indexing.active && indexing.persisted === true && indexing.errors.length === 0 && (
+          <div className="p-3 rounded-2xl bg-teal-50/70 dark:bg-teal-950/20 border border-teal-200 dark:border-teal-500/50">
+            <span className="text-xs text-teal-700 dark:text-teal-300 flex items-center gap-2">
+              <span className="w-1.5 h-1.5 rounded-full bg-teal-600 dark:bg-teal-400"></span>
+              Knowledge index saved to device storage
+            </span>
+          </div>
+        )}
+
         {/* Import Warnings / Errors Disclosure */}
         {indexing.errors.length > 0 && (
           <div className="p-4 rounded-2xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50">
@@ -174,6 +211,36 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({
                 ))}
               </ul>
             )}
+          </div>
+        )}
+
+        {/* Empty index guidance when errors prevented indexing */}
+        {chunks.length === 0 && indexing.errors.length > 0 && !indexing.active && (
+          <div className="p-4 rounded-2xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50">
+            <h3 className="text-sm font-bold text-amber-900 dark:text-amber-300">
+              Knowledge index is empty
+            </h3>
+            <p className="text-xs text-amber-800 dark:text-amber-200 mt-1">
+              No documents were successfully indexed. {indexing.errors.length} file(s) were skipped or
+              could not be read. See the errors above for details. Try re-importing the folder or
+              individual files.
+            </p>
+          </div>
+        )}
+
+        {/* Indexed Source Inventory */}
+        {chunks.length > 0 && (
+          <div className="p-5 rounded-2xl bg-white dark:bg-[#14171F] border border-slate-200/90 dark:border-slate-800 space-y-3">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">Indexed Source Inventory</h2>
+            <div className="max-h-64 overflow-y-auto space-y-2">
+              {[...new Map(chunks.map((c) => [c.source, chunks.filter((x) => x.source === c.source).length])).entries()]
+                .sort(([a], [b]) => a.localeCompare(b)).map(([source, count]) => (
+                  <div key={source} className="flex items-center justify-between gap-3 p-2 rounded-lg bg-slate-50 dark:bg-[#0D1016]">
+                    <span className="text-xs font-mono text-slate-700 dark:text-slate-300 break-all">{source}</span>
+                    <span className="text-xs text-teal-700 dark:text-teal-400 shrink-0">{count} chunks</span>
+                  </div>
+                ))}
+            </div>
           </div>
         )}
 

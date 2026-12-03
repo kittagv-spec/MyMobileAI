@@ -109,6 +109,8 @@ export interface IndexingProgress {
   total: number;
   label: string;
   errors: string[];
+  /** Whether the knowledge index was successfully persisted to IndexedDB. */
+  persisted?: boolean;
 }
 
 export interface RuntimeDiagnostics {

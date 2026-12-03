@@ -329,6 +329,19 @@ export async function saveKnowledgeChunks(chunks: KnowledgeChunk[]): Promise<voi
   }
 }
 
+/**
+ * Evicts all but the most recent `keepCount` chat sessions to free IndexedDB
+ * space when the storage quota is reached. Returns the number of sessions
+ * removed.
+ */
+export async function evictOldSessions(keepCount = 10): Promise<number> {
+  const sessions = await loadSessions();
+  if (sessions.length <= keepCount) return 0;
+  const kept = sessions.slice(-keepCount);
+  await saveSessions(kept);
+  return sessions.length - keepCount;
+}
+
 export function loadSystemPrompt(): string {
   return safeStorageGet('kitta_system_prompt') || DEFAULT_SYSTEM_PROMPT;
 }

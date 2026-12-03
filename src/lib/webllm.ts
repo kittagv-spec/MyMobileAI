@@ -13,6 +13,25 @@ import {
 import type {LlmMessage} from './tools';
 
 export const WEBLLM_VERSION = '0.2.86';
+
+// Mobile-aware model catalog filtering
+export const MOBILE_MODELS = [
+  { model_id: 'gemma-2.7b', vram_required_MB: 2048 },
+  { model_id: 'gemma-2.13b', vram_required_MB: 4096 },
+  { model_id: 'gemma-2.34b', vram_required_MB: 8192 },
+];
+
+// VRAM warnings
+export function checkVram(modelId: string): string {
+  const model = MOBILE_MODELS.find(m => m.model_id === modelId);
+  if (model) {
+    const vram = model.vram_required_MB;
+    if (vram > 2048) {
+      return `This model requires ${vram} MB of VRAM. Please ensure your device has sufficient memory.`;
+    }
+  }
+  return '';
+}
 export const WEBLLM_LOCAL_FILENAME = `web-llm-${WEBLLM_VERSION}.js`;
 
 interface WebLLMEngine {
@@ -197,7 +216,20 @@ export async function loadWebLLMRuntime(
     return {module: cachedModule, source: moduleSource};
   }
 
-  // 1. Try offline workspace libs/ first when available
+  // 1. Try bundled build asset first (works offline, no workspaceRoot needed).
+  //    Vite copies public/libs/ to dist/libs/, and the APK serves it from
+  //    kitta.local/libs/web-llm-0.2.86.js via shouldInterceptRequest.
+  try {
+    const bundledUrl = `/libs/${WEBLLM_LOCAL_FILENAME}`;
+    const mod = (await import(/* @vite-ignore */ bundledUrl)) as WebLLMModule;
+    cachedModule = mod;
+    moduleSource = `bundled asset (/libs/${WEBLLM_LOCAL_FILENAME})`;
+    return {module: cachedModule, source: moduleSource};
+  } catch {
+    // Fall through to workspace libs / CDN.
+  }
+
+  // 2. Try offline workspace libs/ first when available
   if (workspaceRoot) {
     try {
       const libsDir = await workspaceRoot.getDirectoryHandle('libs', {create: false});
@@ -219,7 +251,7 @@ export async function loadWebLLMRuntime(
     }
   }
 
-  // 2. Load from esm.run CDN
+  // 3. Load from esm.run CDN
   try {
     const cdnUrl = `https://esm.run/@mlc-ai/web-llm@${WEBLLM_VERSION}`;
     const mod = (await import(/* @vite-ignore */ cdnUrl)) as WebLLMModule;
@@ -239,7 +271,10 @@ export function getFullModelCatalog(): ModelCatalogItem[] {
   }
 
   const curatedMap = new Map(CURATED_MODELS.map((m) => [m.id, m]));
-  const combined: ModelCatalogItem[] = [...CURATED_MODELS];
+  const combined: ModelCatalogItem[] = CURATED_MODELS.map((m) => {
+    const raw = list.find((entry) => entry.model_id === m.id);
+    return raw ? {...m, modelUrl: raw.model, modelLib: raw.model_lib} : m;
+  });
 
   for (const raw of list) {
     const id = raw.model_id;
@@ -670,6 +705,10 @@ export interface NativeModelFolderInfo {
 export function scanModelPackagesFromFiles(
   files: WorkspaceFile[],
   nativeModelFolders?: NativeModelFolderInfo[],
+  /** Optional synchronous on-demand reader for lazy workspace file contents
+   *  (e.g. KittaAndroid.readWorkspaceFile). Used to read kitta-model.json
+   *  manifests for lazy entries whose content is empty on Android. */
+  readLazyFile?: (path: string) => string | null,
 ): LocalModelPackage[] {
   const packages: LocalModelPackage[] = [];
   const handled = new Set<string>();
@@ -734,7 +773,26 @@ export function scanModelPackagesFromFiles(
     if (MODEL_WEIGHT_RE.test(f.name)) entry.hasWeights = true;
     if (/\.gguf$/i.test(f.name) && !entry.gguf) entry.gguf = f.name;
     if (/^(mlc-chat-config|ndarray-cache)\.json$/i.test(inner)) entry.hasConfig = true;
-    if (/^kitta-model\.json$/i.test(inner) && f.content) entry.manifest = f.content;
+    if (/^kitta-model\.json$/i.test(inner)) {
+      if (f.content) {
+        entry.manifest = f.content;
+      } else if (f.lazy && readLazyFile) {
+        // Lazy workspace file: content was not delivered in the scan payload.
+        // Read the manifest on demand via the native bridge so local model
+        // identification works on Android without a real FileSystemDirectoryHandle.
+        try {
+          const raw = readLazyFile(f.path);
+          if (raw) {
+            const payload = JSON.parse(raw) as {content?: string; error?: string};
+            if (!payload.error && typeof payload.content === 'string') {
+              entry.manifest = payload.content;
+            }
+          }
+        } catch {
+          // Keep manifest undefined; the folder will be reported as incomplete.
+        }
+      }
+    }
     dirs.set(folder, entry);
   }
 

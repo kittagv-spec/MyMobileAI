@@ -24,15 +24,26 @@ export interface KittaAndroidBridge extends KittaNativeInferenceBridge {
   saveFile?: (relativePath: string, content: string) => boolean;
   /**
    * Synchronous native web search (Wikipedia + DuckDuckGo over HTTPS).
-   * Returns a JSON string: {provider, answer, results:[{title,url,snippet}]}
-   * or {error: string} on failure. Runs on the WebView JavaBridge thread.
+   * Returns a pending JSON marker {status:'pending',requestId:'...'} immediately;
+   * results arrive asynchronously via window.__kittaOnWebSearchResult(requestId, jsonPayload).
+   * Runs on a background thread on the native side â€” never blocks the WebView UI thread.
    */
   webSearchJson?: (query: string, maxResults: number) => string;
+  /**
+   * Register a callback for async web-search results delivered by the native bridge.
+   * The callback receives (requestId: string, jsonPayload: string).
+   */
+  onWebSearchResult?: (requestId: string, jsonPayload: string) => void;
   /**
    * On-demand read of a lazily-scanned workspace file. Returns a JSON string:
    * {path, size, encoding: 'utf8'|'base64', content} or {error: string}.
    */
   readWorkspaceFile?: (relativePath: string) => string;
+  /**
+   * Download an HTTPS URL and write it to a file in the connected workspace.
+   * Returns true on success. Runs on a background thread on the native side.
+   */
+  downloadFile?: (url: string, relativePath: string) => boolean;
 }
 
 export function getKittaAndroidBridge(): KittaAndroidBridge | null {

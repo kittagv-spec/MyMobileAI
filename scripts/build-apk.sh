@@ -159,27 +159,32 @@ fi
 # 6. Zipalign on 4-byte boundary
 "$ZIPALIGN" -f -p 4 "$WORK_DIR/unsigned.apk" "$WORK_DIR/aligned.apk"
 
-# 7. Sign APK. A persistent keystore is used by default so upgrades install
-# cleanly; override with KITTA_KEYSTORE to point at a release key.
-KEYSTORE="${KITTA_KEYSTORE:-$HOME/.kitta-release.keystore}"
+# 7. Sign APK. Requires a keystore and passwords supplied via environment
+# variables (never committed). Upgrades install cleanly when the same keystore
+# is reused; override the keystore path with KITTA_KEYSTORE.
+KEYSTORE="${KITTA_KEYSTORE:-}"
+KEYSTORE_PASS="${KITTA_KEYSTORE_PASS:-}"
+KEY_PASS="${KITTA_KEY_PASS:-}"
+
+if [ -z "$KEYSTORE" ] || [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_PASS" ]; then
+  echo "ERROR: APK signing requires KITTA_KEYSTORE, KITTA_KEYSTORE_PASS, and KITTA_KEY_PASS env vars." >&2
+  echo "  Generate a keystore first, e.g.:" >&2
+  echo "    keytool -genkeypair -v -keystore \$HOME/.kitta-release.keystore -storepass <your-keystore-pass>" >&2
+  echo "        -alias kitta -keypass <your-key-pass> -keyalg RSA -keysize 2048 -validity 10000" >&2
+  echo "  Then export KITTA_KEYSTORE, KITTA_KEYSTORE_PASS, KITTA_KEY_PASS before building." >&2
+  exit 1
+fi
+
 if [ ! -f "$KEYSTORE" ]; then
-  mkdir -p "$(dirname "$KEYSTORE")"
-  keytool -genkeypair -v \
-    -keystore "$KEYSTORE" \
-    -storepass kittamobileai \
-    -alias kitta \
-    -keypass kittamobileai \
-    -keyalg RSA \
-    -keysize 2048 \
-    -validity 10000 \
-    -dname "CN=Kitta Mobile AI, OU=Mobile, O=Kitta, L=Bengaluru, ST=KA, C=IN" >/dev/null 2>&1
+  echo "ERROR: Keystore not found at $KEYSTORE" >&2
+  exit 1
 fi
 
 "$APKSIGNER" sign \
   --v4-signing-enabled false \
   --ks "$KEYSTORE" \
-  --ks-pass pass:kittamobileai \
-  --key-pass pass:kittamobileai \
+  --ks-pass pass:"$KEYSTORE_PASS" \
+  --key-pass pass:"$KEY_PASS" \
   --ks-key-alias kitta \
   --out "$ROOT_DIR/kitta-mobile-ai.apk" \
   "$WORK_DIR/aligned.apk"

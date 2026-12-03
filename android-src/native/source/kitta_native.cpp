@@ -1,8 +1,10 @@
 #include <jni.h>
 #include <android/log.h>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include <cstring>
 
@@ -15,7 +17,8 @@
 static llama_model* g_model = nullptr;
 static llama_context* g_ctx = nullptr;
 static llama_sampler* g_sampler = nullptr;
-static std::mutex g_mutex;
+static std::mutex g_mutex;            // protects g_model/g_ctx/g_sampler handle swaps only
+static std::atomic<int> g_generation_active{0}; // increments while a generation is in flight
 static std::atomic<bool> g_interrupt{false};
 static bool g_backend_initialized = false;
 
@@ -154,6 +157,14 @@ Java_ai_kitta_mobile_MainActivity_nativeUnloadModel(
     JNIEnv* env, jobject activity)
 {
     g_interrupt = true;
+
+    // Wait briefly for an in-flight generation to observe the interrupt flag
+    // and exit its loop, then free handles under the mutex. This avoids
+    // blocking for the entire duration of a long generation.
+    for (int i = 0; i < 100 && g_generation_active.load() > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
     std::lock_guard<std::mutex> lock(g_mutex);
 
     if (g_sampler) { llama_sampler_free(g_sampler); g_sampler = nullptr; }
@@ -168,17 +179,28 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_ai_kitta_mobile_MainActivity_nativeGenerate(
     JNIEnv* env, jobject activity, jstring requestIdText, jstring promptText, jint maxTokensArg)
 {
-    std::lock_guard<std::mutex> lock(g_mutex);
-
+    // Capture handles under the mutex, then release it before the generation
+    // loop so nativeUnloadModel() is not blocked for the entire generation.
     std::string requestId = fromJava(env, requestIdText);
-    if (!g_model || !g_ctx || !g_sampler) {
-        callbackString("onNativeError", requestId.c_str(), "Native model is not loaded.");
-        return JNI_FALSE;
+    llama_model* model = nullptr;
+    llama_context* ctx = nullptr;
+    llama_sampler* sampler = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_model || !g_ctx || !g_sampler) {
+            callbackString("onNativeError", requestId.c_str(), "Native model is not loaded.");
+            return JNI_FALSE;
+        }
+        model = g_model;
+        ctx = g_ctx;
+        sampler = g_sampler;
     }
 
     g_interrupt = false;
+    g_generation_active.store(1);
+
     std::string prompt = fromJava(env, promptText);
-    const llama_vocab* vocab = llama_model_get_vocab(g_model);
+    const llama_vocab* vocab = llama_model_get_vocab(model);
 
     std::vector<llama_token> tokens(prompt.size() + 512);
     int tokenCount = llama_tokenize(
@@ -193,13 +215,14 @@ Java_ai_kitta_mobile_MainActivity_nativeGenerate(
     }
 
     if (tokenCount <= 0) {
+        g_generation_active.store(0);
         callbackString("onNativeError", requestId.c_str(), "Prompt tokenization failed.");
         return JNI_FALSE;
     }
 
     tokens.resize(tokenCount);
-    llama_memory_clear(llama_get_memory(g_ctx), true);
-    llama_sampler_reset(g_sampler);
+    llama_memory_clear(llama_get_memory(ctx), true);
+    llama_sampler_reset(sampler);
 
     llama_batch batch = llama_batch_init(tokenCount, 0, 1);
     for (int i = 0; i < tokenCount; ++i) {
@@ -211,8 +234,9 @@ Java_ai_kitta_mobile_MainActivity_nativeGenerate(
     }
     batch.n_tokens = tokenCount;
 
-    if (llama_decode(g_ctx, batch) != 0) {
+    if (llama_decode(ctx, batch) != 0) {
         llama_batch_free(batch);
+        g_generation_active.store(0);
         callbackString("onNativeError", requestId.c_str(), "Prompt evaluation failed.");
         return JNI_FALSE;
     }
@@ -225,7 +249,7 @@ Java_ai_kitta_mobile_MainActivity_nativeGenerate(
     for (int generated = 0; generated < maxTokens; ++generated) {
         if (g_interrupt.load()) break;
 
-        llama_token token = llama_sampler_sample(g_sampler, g_ctx, -1);
+        llama_token token = llama_sampler_sample(sampler, ctx, -1);
         if (token == eos) break;
 
         char piece[256];
@@ -247,13 +271,14 @@ Java_ai_kitta_mobile_MainActivity_nativeGenerate(
         batch.seq_id[0][0] = 0;
         batch.logits[0] = true;
 
-        if (llama_decode(g_ctx, batch) != 0) {
+        if (llama_decode(ctx, batch) != 0) {
             callbackString("onNativeError", requestId.c_str(), "Token generation failed.");
             break;
         }
     }
 
     llama_batch_free(batch);
+    g_generation_active.store(0);
     callbackDone(requestId.c_str());
     return JNI_TRUE;
 }

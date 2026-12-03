@@ -46,6 +46,8 @@ import {
   saveWebSettings,
   safeStorageGet,
   safeStorageSet,
+  StorageError,
+  evictOldSessions,
 } from './lib/storage';
 import {
   answerLocalTimeQuestion,
@@ -119,6 +121,8 @@ interface NativeFolderPayload {
   skippedCount?: number;
   /** Knowledge files arrive via __kittaOnKnowledgeBatch, not payload.files. */
   batched?: boolean;
+  /** Total number of knowledge batches expected (when batched). */
+  totalBatches?: number;
   /** Files skipped because their extension is not a supported document type. */
   unsupportedCount?: number;
   unsupportedSample?: string[];
@@ -242,17 +246,34 @@ export default function App() {
       next: KnowledgeChunk[],
       onError?: (message: string) => void,
     ): Promise<boolean> => {
-      try {
-        await saveKnowledgeChunks(next);
-        knowledgeChunksRef.current = next;
-        setKnowledgeChunks(next);
-        return true;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error('[knowledge] Failed to persist the knowledge index:', err);
-        onError?.(message);
-        return false;
-      }
+      const attempt = async (evicted: boolean): Promise<boolean> => {
+        try {
+          await saveKnowledgeChunks(next);
+          knowledgeChunksRef.current = next;
+          setKnowledgeChunks(next);
+          return true;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const isQuota =
+            err instanceof StorageError &&
+            (message.includes('storage is full') || message.includes('QuotaExceeded'));
+          console.error('[knowledge] Failed to persist the knowledge index:', err);
+          if (isQuota && !evicted) {
+            // Try to free space by evicting old chat sessions, then retry once.
+            try {
+              const removed = await evictOldSessions(10);
+              if (removed > 0) {
+                return attempt(true);
+              }
+            } catch {
+              // Fall through to error reporting.
+            }
+          }
+          onError?.(message);
+          return false;
+        }
+      };
+      return attempt(false);
     },
     [],
   );
@@ -292,6 +313,7 @@ export default function App() {
             total: 0,
             label: 'Knowledge index could not be saved',
             errors: [message],
+            persisted: false,
           });
         });
         if (!persisted) {
@@ -427,12 +449,49 @@ export default function App() {
       if (isRunningInsideNativeApp()) {
         const bridge = getKittaAndroidBridge();
         if (typeof bridge?.webSearchJson === 'function') {
+          // webSearchJson is now async: it returns a {status:'pending',requestId}
+          // marker immediately and delivers results via __kittaOnWebSearchResult.
           const raw = bridge.webSearchJson(query, 5);
-          if (signal.aborted) {
-            throw new DOMException('The operation was aborted.', 'AbortError');
+          let requestId: string | null = null;
+          try {
+            const marker = JSON.parse(raw);
+            if (marker.status === 'pending' && typeof marker.requestId === 'string') {
+              requestId = marker.requestId;
+            } else if (typeof marker.error === 'string') {
+              throw new Error(marker.error);
+            } else {
+              // Fallback: treat raw as a direct JSON payload (older bridge).
+              const parsed = parseNativeSearchJson(raw);
+              return {answer: parsed.answer, results: parsed.results};
+            }
+          } catch {
+            // If parsing the marker fails, fall through to public-web below.
           }
-          const parsed = parseNativeSearchJson(raw);
-          return {answer: parsed.answer, results: parsed.results};
+          if (requestId) {
+            if (signal.aborted) {
+              throw new DOMException('The operation was aborted.', 'AbortError');
+            }
+            const jsonPayload = await new Promise<string>((resolve, reject) => {
+              const abortHandler = () => {
+                nativeSearchPending.current.delete(requestId);
+                reject(new DOMException('The operation was aborted.', 'AbortError'));
+              };
+              signal.addEventListener('abort', abortHandler, {once: true});
+              nativeSearchPending.current.set(requestId, {
+                resolve: (payload: string) => {
+                  signal.removeEventListener('abort', abortHandler);
+                  resolve(payload);
+                },
+                reject: (err: Error) => {
+                  signal.removeEventListener('abort', abortHandler);
+                  reject(err);
+                },
+                signal,
+              });
+            });
+            const parsed = parseNativeSearchJson(jsonPayload);
+            return {answer: parsed.answer, results: parsed.results};
+          }
         }
       }
 
@@ -990,22 +1049,77 @@ export default function App() {
       setLocalPackages(pkgs);
     } else {
       // SAF lazy-scan mode: derive packages from the loaded file list.
-      setLocalPackages(scanModelPackagesFromFiles(files, nativeModelFoldersRef.current));
+      // Pass bridge.readWorkspaceFile so scanModelPackagesFromFiles can read
+      // kitta-model.json manifests on demand for lazy entries on Android.
+      const bridge = getKittaAndroidBridge();
+      setLocalPackages(
+        scanModelPackagesFromFiles(
+          files,
+          nativeModelFoldersRef.current,
+          bridge?.readWorkspaceFile ?? undefined,
+        ),
+      );
     }
   }, [workspaceRoot, files]);
 
   // Receive Android SAF folder selection results (ACTION_OPEN_DOCUMENT_TREE)
-  const knowledgeBatchRef = useRef<NativePickedFile[]>([]);
+  /** Knowledge batches received from the native side. Each entry carries
+   *  batchIndex, totalBatches, totalFiles, and files so the WebView can
+   *  verify that no batch was lost in transit (FIX-05). */
+  const knowledgeBatchesRef = useRef<{
+    batchIndex: number;
+    totalBatches: number;
+    totalFiles: number;
+    files: NativePickedFile[];
+  }[]>([]);
+  /** Pending async native web-search requests: requestId -> {resolve, reject, signal}. */
+  const nativeSearchPending = useRef<Map<string, {resolve: (v: string) => void; reject: (e: Error) => void; signal?: AbortSignal}>>(new Map());
   useEffect(() => {
     const win = window as unknown as {
       __kittaOnFolderPicked?: (jsonPayload: string) => void;
-      __kittaOnKnowledgeBatch?: (files: NativePickedFile[]) => void;
+      __kittaOnKnowledgeBatch?: (batch: unknown) => void;
+      __kittaOnWebSearchResult?: (requestId: string, jsonPayload: string) => void;
     };
 
     // Native knowledge files are streamed in small batches so large folders
-    // are never truncated by a single evaluateJavascript payload.
-    win.__kittaOnKnowledgeBatch = (files) => {
-      if (Array.isArray(files)) knowledgeBatchRef.current.push(...files);
+    // are never truncated by a single evaluateJavascript payload. Each batch
+    // carries batchIndex/totalBatches so the WebView can verify completeness.
+    win.__kittaOnKnowledgeBatch = (batch) => {
+      if (batch && typeof batch === 'object' && 'batchIndex' in batch) {
+        const b = batch as { batchIndex?: unknown; totalBatches?: unknown; totalFiles?: unknown; files?: unknown };
+        knowledgeBatchesRef.current.push({
+          batchIndex: typeof b.batchIndex === 'number' ? b.batchIndex : 0,
+          totalBatches: typeof b.totalBatches === 'number' ? b.totalBatches : 0,
+          totalFiles: typeof b.totalFiles === 'number' ? b.totalFiles : 0,
+          files: Array.isArray(b.files) ? (b.files as NativePickedFile[]) : [],
+        });
+      } else if (Array.isArray(batch)) {
+        // Backward-compatible: old bridge sends a plain array of files.
+        knowledgeBatchesRef.current.push({
+          batchIndex: 0,
+          totalBatches: 1,
+          totalFiles: batch.length,
+          files: batch as NativePickedFile[],
+        });
+      }
+    };
+
+    // Async native web-search results: resolve the matching pending Promise.
+    win.__kittaOnWebSearchResult = (requestId, jsonPayload) => {
+      const pending = nativeSearchPending.current.get(requestId);
+      if (!pending) return;
+      nativeSearchPending.current.delete(requestId);
+      if (pending.signal?.aborted) {
+        pending.reject(new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
+      try {
+        // Validate payload shape before resolving so callers get clean errors.
+        JSON.parse(jsonPayload);
+        pending.resolve(jsonPayload);
+      } catch (err) {
+        pending.reject(new Error('Native web search returned malformed JSON'));
+      }
     };
 
     win.__kittaOnFolderPicked = (jsonPayload: string) => {
@@ -1028,14 +1142,32 @@ export default function App() {
           }
 
           const folderTitle = payload.folderName || 'Connected Folder';
-          // Knowledge payloads carry file contents in prior batches.
-          const pickedFiles = payload.batched
-            ? knowledgeBatchRef.current.splice(0)
-            : payload.files || [];
+          // Knowledge payloads carry file contents in prior batches. Verify
+          // that every expected batch arrived before indexing (FIX-05).
+          const batchErrors: string[] = [];
+          let pickedFiles: NativePickedFile[] = [];
+          if (payload.batched) {
+            const totalBatches =
+              typeof payload.totalBatches === 'number' ? payload.totalBatches : 0;
+            const received = knowledgeBatchesRef.current.splice(0);
+            const receivedIndices = new Set(received.map((b) => b.batchIndex));
+            const missing: number[] = [];
+            for (let i = 0; i < totalBatches; i++) {
+              if (!receivedIndices.has(i)) missing.push(i);
+            }
+            if (missing.length > 0) {
+              batchErrors.push(
+                `Knowledge batch incomplete: ${missing.length} of ${totalBatches} batch(es) missing (indices: ${missing.join(', ')})`,
+              );
+            }
+            pickedFiles = received.flatMap((b) => b.files);
+          } else {
+            pickedFiles = payload.files || [];
+          }
 
           if (payload.purpose === 'knowledge') {
             indexCancelRef.current = false;
-            const errors = [...(payload.skipped || [])];
+            const errors = [...(payload.skipped || []), ...batchErrors];
             if (payload.unsupportedCount) {
               const sample = (payload.unsupportedSample || []).slice(0, 3).join(', ');
               errors.push(
@@ -1079,12 +1211,21 @@ export default function App() {
               try {
                 const lower = item.name.toLowerCase();
                 let text = '';
+                let parseWarnings: string[] = [];
                 if (item.encoding === 'base64') {
-                  text = await extractTextFromFile(decodeBase64ToFile(item.content, item.name));
+                  const result = await extractTextFromFile(decodeBase64ToFile(item.content, item.name));
+                  text = result.text;
+                  parseWarnings = result.warnings;
                 } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
-                  text = await extractTextFromFile(new File([item.content], item.name, {type: 'text/html'}));
+                  const result = await extractTextFromFile(new File([item.content], item.name, {type: 'text/html'}));
+                  text = result.text;
+                  parseWarnings = result.warnings;
                 } else {
                   text = normalizeUnicodeText(item.content);
+                }
+                // Surface LiteParse warnings (e.g. offline PDF fallback) as notices.
+                for (const w of parseWarnings) {
+                  errors.push(`${item.path}: ${w}`);
                 }
                 if (!text.trim()) {
                   errors.push(`${item.path}: Empty or unreadable text`);
@@ -1117,6 +1258,7 @@ export default function App() {
                     : `Indexed folder "${folderTitle}"`
                   : `Indexed folder "${folderTitle}" (not saved)`,
               errors,
+              persisted,
             });
             return;
           }
@@ -1127,7 +1269,7 @@ export default function App() {
           setWorkspaceRoot(null);
           setWorkspaceName(folderTitle);
           setWorkspaceMode('fs-handle');
-          knowledgeBatchRef.current = [];
+          knowledgeBatchesRef.current = [];
 
           const converted: WorkspaceFile[] = [];
           for (const item of pickedFiles) {
@@ -1147,9 +1289,11 @@ export default function App() {
               const lower = item.name.toLowerCase();
               let text = '';
               if (item.encoding === 'base64') {
-                text = await extractTextFromFile(decodeBase64ToFile(item.content, item.name));
+                const result = await extractTextFromFile(decodeBase64ToFile(item.content, item.name));
+                text = result.text;
               } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
-                text = await extractTextFromFile(new File([item.content], item.name, {type: 'text/html'}));
+                const result = await extractTextFromFile(new File([item.content], item.name, {type: 'text/html'}));
+                text = result.text;
               } else {
                 text = normalizeUnicodeText(item.content);
               }
@@ -1203,7 +1347,13 @@ export default function App() {
     return () => {
       delete win.__kittaOnFolderPicked;
       delete win.__kittaOnKnowledgeBatch;
-      knowledgeBatchRef.current = [];
+      delete win.__kittaOnWebSearchResult;
+      knowledgeBatchesRef.current = [];
+      // Reject any pending native web searches on cleanup.
+      for (const [, pending] of nativeSearchPending.current) {
+        pending.reject(new Error('Component unmounted'));
+      }
+      nativeSearchPending.current.clear();
     };
   }, [persistKnowledgeChunks]);
 
@@ -1263,11 +1413,11 @@ export default function App() {
             try {
               const f = await (entry as FileSystemFileHandle).getFile();
               if (f.size <= 2 * 1024 * 1024) {
-                const text = await extractTextFromFile(f);
+                const result = await extractTextFromFile(f);
                 collected.push({
                   path: rel,
                   name,
-                  content: text,
+                  content: result.text,
                   size: f.size,
                   updatedAt: new Date(f.lastModified).toISOString(),
                   origin: 'fs-handle',
@@ -1307,13 +1457,13 @@ export default function App() {
     for (const file of Array.from(fileList)) {
       if (!isSupportedKnowledgeFile(file.name)) continue;
       try {
-        const text = await extractTextFromFile(file);
+        const result = await extractTextFromFile(file);
         const relPath =
           (file as File & {webkitRelativePath?: string}).webkitRelativePath || file.name;
         const entry: WorkspaceFile = {
           path: relPath,
           name: file.name,
-          content: text,
+          content: result.text,
           size: file.size,
           updatedAt: new Date().toISOString(),
           origin: 'vault',
@@ -1583,9 +1733,12 @@ export default function App() {
 
       discovered++;
       try {
-        const text = await extractTextFromFile(file);
+        const result = await extractTextFromFile(file);
         processed++;
-        const chunks = createChunksForDocument(rel, text);
+        for (const w of result.warnings) {
+          errors.push(`Parsing notice for ${file.name}: ${w}`);
+        }
+        const chunks = createChunksForDocument(rel, result.text);
         for (const chunk of chunks) {
           const sourceChunks = newChunksBySource.get(chunk.source) || [];
           sourceChunks.push(chunk);
@@ -1729,13 +1882,16 @@ export default function App() {
           errors: [...errors],
         });
         try {
-          const text = await extractTextFromFile(file);
-          if (!text.trim()) {
+          const result = await extractTextFromFile(file);
+          for (const w of result.warnings) {
+            errors.push(`Parsing notice for ${rel}: ${w}`);
+          }
+          if (!result.text.trim()) {
             errors.push(`${rel}: Empty or unreadable text`);
             continue;
           }
           processed++;
-          newChunksBySource.set(rel, createChunksForDocument(rel, text));
+          newChunksBySource.set(rel, createChunksForDocument(rel, result.text));
         } catch (err) {
           errors.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -1808,9 +1964,17 @@ export default function App() {
             continue;
           }
           if (parsed.encoding === 'base64') {
-            text = await extractTextFromFile(decodeBase64ToFile(parsed.content, f.name));
+            const result = await extractTextFromFile(decodeBase64ToFile(parsed.content, f.name));
+            text = result.text;
+            for (const w of result.warnings) {
+              errors.push(`Parsing notice for ${f.path}: ${w}`);
+            }
           } else if (/\.html?$/i.test(f.name)) {
-            text = await extractTextFromFile(new File([parsed.content], f.name, {type: 'text/html'}));
+            const result = await extractTextFromFile(new File([parsed.content], f.name, {type: 'text/html'}));
+            text = result.text;
+            for (const w of result.warnings) {
+              errors.push(`Parsing notice for ${f.path}: ${w}`);
+            }
           } else {
             text = normalizeUnicodeText(parsed.content);
           }
@@ -1987,6 +2151,7 @@ export default function App() {
             webGpuAvailable={diagnostics?.webGpuAvailable ?? 'gpu' in navigator}
             webllmSource={diagnostics?.webllmSource || 'ready'}
             workspaceConnected={workspaceMode === 'fs-handle'}
+            workspaceRoot={workspaceRoot}
             workspaceModelsDirPresent={files.some((f) => f.path.startsWith('models/'))}
             onLoadModel={handleLoadModel}
             onUnloadModel={handleUnloadModel}
@@ -2034,6 +2199,22 @@ export default function App() {
               indexCancelRef.current = true;
             }}
             onClearIndex={handleClearKnowledge}
+            onRetryIndexing={async () => {
+              const persisted = await persistKnowledgeChunks(knowledgeChunks, (message) => {
+                setIndexing((prev) => ({
+                  ...prev,
+                  errors: [...prev.errors, `Storage: ${message}`],
+                  persisted: false,
+                }));
+              });
+              if (persisted) {
+                setIndexing((prev) => ({
+                  ...prev,
+                  persisted: true,
+                  label: 'Knowledge index saved to device storage',
+                }));
+              }
+            }}
           />
         )}
 

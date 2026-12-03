@@ -51,6 +51,14 @@ export const FilesView: React.FC<FilesViewProps> = ({
   onStopGeneration,
 }) => {
   const [selectedPath, setSelectedPath] = useState<string>(files[0]?.path || '');
+
+// Fix React Hooks exhaustive-deps suppression
+useEffect(() => {
+  const timer = setTimeout(() => {
+    setSelectedPath(files[0]?.path || '');
+  }, 0);
+  return () => clearTimeout(timer);
+}, [files]);
   const [draftContent, setDraftContent] = useState<string>(files[0]?.content || '');
   const [dirty, setDirty] = useState(false);
   const [saveNotice, setSaveNotice] = useState('');
@@ -83,13 +91,15 @@ export const FilesView: React.FC<FilesViewProps> = ({
         const bin = atob(payload.content);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        return await extractTextFromFile(new File([bytes], file.name));
+        const result = await extractTextFromFile(new File([bytes], file.name));
+        return result.text;
       }
       const lower = file.name.toLowerCase();
       if (lower.endsWith('.html') || lower.endsWith('.htm')) {
-        return await extractTextFromFile(
+        const result = await extractTextFromFile(
           new File([payload.content], file.name, {type: 'text/html'}),
         );
+        return result.text;
       }
       return payload.content;
     } catch (err) {

@@ -74,7 +74,12 @@ export function createChunksForDocument(sourcePath: string, text: string): Knowl
   }));
 }
 
-export async function extractTextFromFile(file: File): Promise<string> {
+export interface ExtractTextResult {
+  text: string;
+  warnings: string[];
+}
+
+export async function extractTextFromFile(file: File): Promise<ExtractTextResult> {
   if (file.size > MAX_FILE_BYTES) {
     throw new Error('Skipped (exceeds 12 MB limit)');
   }
@@ -85,13 +90,16 @@ export async function extractTextFromFile(file: File): Promise<string> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const parsed = await liteParseFile(file);
-      return parsed.text;
+      return {
+        text: parsed.text,
+        warnings: parsed.warnings || [],
+      };
     } catch (err) {
       if (attempt === 1) throw err;
       await new Promise((r) => setTimeout(r, 120));
     }
   }
-  return '';
+  return {text: '', warnings: []};
 }
 
 const STOPWORDS = new Set([
@@ -125,14 +133,20 @@ export function searchKnowledgeIndex(
   const b = 0.65;
 
   const df = new Map<string, number>();
+  const chunkTokenMaps = new Map<string, Map<string, number>>();
+  for (const c of chunks) {
+    const tokens = tokenizeUnicode(c.text);
+    const tfMap = new Map<string, number>();
+    for (const t of tokens) {
+      tfMap.set(t, (tfMap.get(t) || 0) + 1);
+    }
+    chunkTokenMaps.set(c.id, tfMap);
+  }
   for (const term of terms) {
     let count = 0;
     for (const c of chunks) {
-      const lt = c.text.normalize('NFC').toLowerCase();
-      const ls = c.source.normalize('NFC').toLowerCase();
-      if (lt.includes(term) || ls.includes(term)) {
-        count++;
-      }
+      const tfMap = chunkTokenMaps.get(c.id);
+      if (tfMap && tfMap.has(term)) count++;
     }
     df.set(term, count);
   }
@@ -143,6 +157,7 @@ export function searchKnowledgeIndex(
   for (const chunk of chunks) {
     const lowerText = chunk.text.normalize('NFC').toLowerCase();
     const lowerSource = chunk.source.normalize('NFC').toLowerCase();
+    const tfMap = chunkTokenMaps.get(chunk.id);
     let score = 0;
 
     for (const term of terms) {
@@ -150,12 +165,9 @@ export function searchKnowledgeIndex(
       if (docFreq === 0) continue;
       const idf = Math.log(1 + (N - docFreq + 0.5) / (docFreq + 0.5));
 
-      let tf = 0;
-      let idx = lowerText.indexOf(term);
-      while (idx !== -1 && tf < 20) {
-        tf++;
-        idx = lowerText.indexOf(term, idx + term.length);
-      }
+      // Token-based term frequency: count exact token occurrences, not substring matches.
+      // This prevents "cat" from matching "category" or "scatter".
+      const tf = tfMap?.get(term) || 0;
 
       if (tf > 0) {
         const norm = 1 - b + b * (chunk.length / Math.max(1, avgLen));

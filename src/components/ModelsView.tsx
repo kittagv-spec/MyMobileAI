@@ -10,7 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {LocalModelPackage, ModelCatalogItem} from '../types';
-import {isRunningInsideNativeApp} from '../lib/nativeBridge';
+import {getKittaAndroidBridge, isRunningInsideNativeApp} from '../lib/nativeBridge';
 import {loadNativeModelFromWorkspace, requestNativeModelSelection} from '../lib/webllm';
 
 interface ModelsViewProps {
@@ -30,6 +30,7 @@ interface ModelsViewProps {
   onClearModelCache?: (modelId: string) => Promise<void>;
   onRefreshLocalModels: () => Promise<void>;
   onGoToFiles: () => void;
+  workspaceRoot: FileSystemDirectoryHandle | null;
 }
 
 const TIER_LABELS: Record<ModelCatalogItem['tier'], string> = {
@@ -55,9 +56,179 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   onClearModelCache,
   onRefreshLocalModels,
   onGoToFiles,
+  workspaceRoot,
 }) => {
   const [query, setQuery] = useState('');
   const [showFullCatalog, setShowFullCatalog] = useState(false);
+  const [downloadId, setDownloadId] = useState<string | null>(null);
+  const [downloadStatus, setDownloadStatus] = useState('');
+  const [downloadProgress, setDownloadProgress] = useState(0);
+  const [downloadCancel, setDownloadCancel] = useState<AbortController | null>(null);
+
+  const downloadModel = async (model: ModelCatalogItem) => {
+    if (!model.modelUrl) return;
+    const controller = new AbortController();
+    setDownloadCancel(controller);
+    setDownloadId(model.id);
+    setDownloadProgress(0);
+    setDownloadStatus('Reading repository file list…');
+    try {
+      if (!workspaceRoot && isRunningInsideNativeApp()) {
+        await downloadModelNative(model, controller);
+        return;
+      }
+      if (!workspaceRoot) throw new Error('No workspace folder connected.');
+      const modelsDir = await workspaceRoot.getDirectoryHandle('models', {create: true});
+      const folderName = model.id.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const outDir = await modelsDir.getDirectoryHandle(folderName, {create: true});
+      const base = model.modelUrl.replace(/\/$/, '');
+      const repoPath = new URL(base).pathname.replace(/^\//, '').replace(/\/$/, '');
+      const api = `https://huggingface.co/api/models/${repoPath}/tree/main?recursive=true`;
+      const listResponse = await fetch(api, {signal: controller.signal});
+      if (!listResponse.ok) throw new Error(`Repository listing HTTP ${listResponse.status}`);
+      const listing = await listResponse.json();
+      const files = (Array.isArray(listing) ? listing : []).filter((f: any) => f.type === 'file' && f.path !== '.gitattributes');
+      if (!files.length) throw new Error('No downloadable files found.');
+      const totalBytes = files.reduce((sum: number, f: any) => sum + (Number(f.size) || 0), 0);
+      let downloadedBytes = 0;
+      for (const file of files) {
+        if (controller.signal.aborted) throw new DOMException('Download cancelled', 'AbortError');
+        setDownloadStatus(`Downloading ${file.path}`);
+        const url = `${base}/resolve/main/${file.path.split('/').map(encodeURIComponent).join('/')}`;
+        const response = await fetch(url, {signal: controller.signal});
+        if (!response.ok) throw new Error(`Download HTTP ${response.status} for ${file.path}`);
+        let target = outDir;
+        const parts = file.path.split('/');
+        for (let i = 0; i < parts.length - 1; i++) target = await target.getDirectoryHandle(parts[i], {create: true});
+        const handle = await target.getFileHandle(parts[parts.length - 1], {create: true});
+        const writer = await handle.createWritable();
+        if (response.body) {
+          const reader = response.body.getReader();
+          while (true) {
+            const {done, value} = await reader.read();
+            if (done) break;
+            await writer.write(value);
+            downloadedBytes += value.byteLength;
+            setDownloadProgress(totalBytes ? Math.min(1, downloadedBytes / totalBytes) : 0);
+          }
+        } else {
+          const blob = await response.blob();
+          await writer.write(blob);
+          downloadedBytes += blob.size;
+          setDownloadProgress(totalBytes ? Math.min(1, downloadedBytes / totalBytes) : 0);
+        }
+        await writer.close();
+      }
+      if (model.modelLib) {
+        setDownloadStatus('Downloading model runtime library…');
+        const r = await fetch(model.modelLib, {signal: controller.signal});
+        if (!r.ok) throw new Error(`Runtime library HTTP ${r.status}`);
+        const name = model.modelLib.split('/').pop() || 'model_lib.wasm';
+        const h = await outDir.getFileHandle(name, {create: true});
+        const w = await h.createWritable();
+        await w.write(await r.blob());
+        await w.close();
+      }
+      const metadata = {model_id: model.id, source: model.modelUrl, model_lib: model.modelLib || null, downloaded_at: new Date().toISOString(), files: files.map((f: any) => f.path)};
+      const mh = await outDir.getFileHandle('kitta-model.json', {create: true});
+      const mw = await mh.createWritable();
+      await mw.write(JSON.stringify(metadata, null, 2));
+      await mw.close();
+      setDownloadStatus('Download complete');
+      await onRefreshLocalModels();
+    } catch (error) {
+      setDownloadStatus(error instanceof Error ? error.message : 'Download failed');
+    } finally {
+      setDownloadId(null);
+      setDownloadCancel(null);
+    }
+  };
+
+  const downloadModelNative = async (
+    model: ModelCatalogItem,
+    controller: AbortController,
+  ): Promise<void> => {
+    const bridge = getKittaAndroidBridge();
+    if (!bridge?.downloadFile) throw new Error('Native download bridge is not available.');
+    const modelUrl = model.modelUrl;
+    if (!modelUrl) throw new Error('Model has no download URL.');
+    const base = modelUrl.replace(/\/$/, '');
+    const repoPath = new URL(base).pathname.replace(/^\//, '').replace(/\/$/, '');
+    const api = `https://huggingface.co/api/models/${repoPath}/tree/main?recursive=true`;
+    const listResponse = await fetch(api, {signal: controller.signal});
+    if (!listResponse.ok) throw new Error(`Repository listing HTTP ${listResponse.status}`);
+    const listing = await listResponse.json();
+    const files = (Array.isArray(listing) ? listing : []).filter(
+      (f: any) => f.type === 'file' && f.path !== '.gitattributes',
+    );
+    if (!files.length) throw new Error('No downloadable files found.');
+    const totalBytes = files.reduce((sum: number, f: any) => sum + (Number(f.size) || 0), 0);
+    let downloadedBytes = 0;
+    const folderName = model.id.replace(/[^a-zA-Z0-9._-]+/g, '_');
+
+    for (const file of files) {
+      if (controller.signal.aborted) throw new DOMException('Download cancelled', 'AbortError');
+      setDownloadStatus(`Downloading ${file.path}`);
+      const url = `${base}/resolve/main/${file.path.split('/').map(encodeURIComponent).join('/')}`;
+      const relPath = `models/${folderName}/${file.path}`;
+      const ok = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(bridge.downloadFile!(url, relPath)), 0);
+        controller.signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          resolve(false);
+        }, {once: true});
+      });
+      if (!ok) throw new Error(`Native download failed for ${file.path}`);
+      downloadedBytes += Number(file.size) || 0;
+      setDownloadProgress(totalBytes ? Math.min(1, downloadedBytes / totalBytes) : 0);
+    }
+
+    if (model.modelLib) {
+      setDownloadStatus('Downloading model runtime library…');
+      const modelLib = model.modelLib;
+      const relPath = `models/${folderName}/${modelLib.split('/').pop() || 'model_lib.wasm'}`;
+      const ok = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(bridge.downloadFile!(modelLib, relPath)), 0);
+        controller.signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          resolve(false);
+        }, {once: true});
+      });
+      if (!ok) throw new Error('Native download failed for model library');
+    }
+
+    const metadata = {
+      model_id: model.id,
+      source: model.modelUrl,
+      model_lib: model.modelLib || null,
+      downloaded_at: new Date().toISOString(),
+      files: files.map((f: any) => f.path),
+    };
+    const metaOk = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() =>
+        resolve(bridge.saveFile!(`models/${folderName}/kitta-model.json`, JSON.stringify(metadata, null, 2))),
+      0);
+      controller.signal.addEventListener('abort', () => {
+        clearTimeout(timer);
+        resolve(false);
+      }, {once: true});
+    });
+    if (!metaOk) throw new Error('Failed to write model metadata');
+    setDownloadStatus('Download complete');
+    await onRefreshLocalModels();
+  };
+
+  const deleteDownloadedModel = async (modelId: string) => {
+    if (!workspaceRoot || !confirm(`Delete downloaded files for ${modelId}?`)) return;
+    try {
+      const modelsDir = await workspaceRoot.getDirectoryHandle('models');
+      const folderName = modelId.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      await modelsDir.removeEntry(folderName, {recursive: true});
+      await onRefreshLocalModels();
+    } catch (error) {
+      setDownloadStatus(error instanceof Error ? error.message : 'Delete failed');
+    }
+  };
 
   const visibleModels = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -140,6 +311,14 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
           </div>
         )}
 
+        {downloadId && (
+          <div className="p-4 rounded-2xl border border-teal-600/40 bg-teal-50 dark:bg-teal-950/20">
+            <div className="flex justify-between items-center gap-3 text-sm"><span className="font-semibold truncate">{downloadId}</span><span className="font-mono">{Math.round(downloadProgress * 100)}%</span></div>
+            <div className="mt-2 h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"><div className="h-full bg-teal-600 transition-all" style={{width: `${downloadProgress * 100}%`}} /></div>
+            <p className="mt-2 text-xs">{downloadStatus}</p>
+            <button type="button" onClick={() => downloadCancel?.abort()} className="mt-3 px-3 py-2 rounded-lg border text-xs font-semibold">Cancel download</button>
+          </div>
+        )}
         {/* Two-column Desktop / Stacked Mobile Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
           {/* Primary Model Catalogue (2 cols on desktop) */}
@@ -232,6 +411,13 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                             </>
                           )}
                         </button>
+                        {workspaceConnected && model.modelUrl && (
+                          localPackages.some((p) => p.modelId === model.id) ? (
+                            <button type="button" onClick={() => void deleteDownloadedModel(model.id)} disabled={Boolean(loadingModelId) || Boolean(downloadId)} className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30">Delete downloaded files</button>
+                          ) : (
+                            <button type="button" onClick={() => void downloadModel(model)} disabled={Boolean(loadingModelId) || Boolean(downloadId)} className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium bg-teal-700 dark:bg-teal-600 text-white disabled:opacity-40">{downloadId === model.id ? 'Downloading…' : 'Download'}</button>
+                          )
+                        )}
                         {onClearModelCache && (
                           <button
                             type="button"
