@@ -9,9 +9,10 @@
     "start": "tsx server.ts --production",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rimraf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx test.ts"
+    "test": "tsx test.ts",
+    "test:e2e": "npx tsx e2e/level1-folder-bridge.e2e.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
@@ -21,6 +22,7 @@
     "lucide-react": "^0.546.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "rimraf": "^6.0.1",
     "vite": "^8.3.0"
   },
   "devDependencies": {
@@ -32,7 +34,7 @@
     "esbuild": "^0.28.2",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
+    "typescript": "^5.5.4",
     "vite-plugin-pwa": "^2.0.0"
   }
 }

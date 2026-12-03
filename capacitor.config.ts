@@ -1,10 +1,28 @@
-// Capacitor configuration for compiling native Android (.apk) and iOS (.ipa) packages
-// See MOBILE_BUILD.md for local Android Studio / Xcode packaging steps.
-const config = {
+export interface CapacitorConfig {
+  appId: string;
+  appName: string;
+  webDir: string;
+  bundledWebRuntime?: boolean;
+  server?: {
+    androidScheme?: string;
+    iosScheme?: string;
+  };
+  android?: {
+    allowMixedContent?: boolean;
+    captureInput?: boolean;
+    webContentsDebuggingEnabled?: boolean;
+  };
+  ios?: {
+    contentInset?: 'automatic' | 'scrollableAxes' | 'never' | 'always';
+    allowsLinkPreview?: boolean;
+    scrollEnabled?: boolean;
+  };
+}
+
+const config: CapacitorConfig = {
   appId: 'ai.kitta.mobile',
   appName: 'Kitta Mobile AI',
   webDir: 'dist',
-  bundledWebRuntime: false,
   server: {
     androidScheme: 'https',
     iosScheme: 'https',

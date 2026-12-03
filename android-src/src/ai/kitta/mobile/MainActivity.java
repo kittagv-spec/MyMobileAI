@@ -53,7 +53,7 @@ public class MainActivity extends Activity {
     private static final String KEY_KNOWLEDGE_TREE_URI = "knowledge_tree_uri";
     private static final long MAX_FILE_BYTES = 16L * 1024L * 1024L;
     private static final int MAX_FILES_SCAN = 200;
-    private static final int MAX_SCAN_DEPTH = 4;
+    private static final int MAX_SCAN_DEPTH = 0;
     // Total scanned-content budget for a single folder pass. Knowledge results
     // are delivered to the WebView in ~2 MB batches, so this guards native
     // memory rather than a single evaluateJavascript payload.
@@ -863,15 +863,17 @@ public class MainActivity extends Activity {
             }
 
             JSONArray filesArray = new JSONArray();
+            JSONArray subfoldersArray = new JSONArray();
             List<String> skipped = new ArrayList<>();
             ScanStats stats = new ScanStats();
             Map<String, JSONObject> modelFolders = new HashMap<>();
-            scanTreeRecursive(cr, treeUri, rootDocId, "", 0, filesArray, skipped, stats,
+            scanTreeRecursive(cr, treeUri, rootDocId, "", 0, filesArray, subfoldersArray, skipped, stats,
                     "workspace".equals(purpose), modelFolders);
 
             JSONObject result = new JSONObject();
             result.put("purpose", purpose);
             result.put("folderName", folderName);
+            result.put("subfolders", subfoldersArray);
             result.put("treeUri", treeUri.toString());
             result.put("skipped", new JSONArray(skipped));
             result.put("scanComplete", stats.isComplete());
@@ -1004,12 +1006,12 @@ public class MainActivity extends Activity {
             String prefix,
             int depth,
             JSONArray outFiles,
+            JSONArray outSubfolders,
             List<String> skipped,
             ScanStats stats,
             boolean trackWriteUris,
             Map<String, JSONObject> modelFolders) {
-        if (depth > MAX_SCAN_DEPTH) {
-            stats.depthLimitReached = true;
+        if (depth > 0) {
             return;
         }
         if (outFiles.length() >= MAX_FILES_SCAN) {
@@ -1044,7 +1046,12 @@ public class MainActivity extends Activity {
 
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                     if ("node_modules".equals(name) || "dist".equals(name) || "build".equals(name)) continue;
-                    scanTreeRecursive(cr, treeUri, docId, relPath, depth + 1, outFiles, skipped, stats, trackWriteUris, modelFolders);
+                    try {
+                        JSONObject subObj = new JSONObject();
+                        subObj.put("name", name);
+                        subObj.put("path", name);
+                        outSubfolders.put(subObj);
+                    } catch (Exception ignored) {}
                     continue;
                 }
 
